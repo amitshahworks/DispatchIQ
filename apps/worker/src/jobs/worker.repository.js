@@ -37,16 +37,23 @@ import { prisma } from '@dispatchiq/database';
  *   job: object,
  *   attempt: object
  * } | null>} Claimed job and attempt, or null when no job is available.
+ *  *
+ * Jobs that have already consumed their configured maximum number of
+ * execution attempts are excluded from claiming. This repository-level
+ * invariant prevents inconsistent QUEUED, SCHEDULED, or RETRYING rows from
+ * being moved back to PROCESSING after their execution budget is exhausted.
  */
+
 export function claimNextJob({ workerId, claimedAt = new Date() }) {
   return prisma.$transaction(async (transaction) => {
     const claimableJobs = await transaction.$queryRaw`
-      SELECT "id"
-      FROM "jobs"
-      WHERE "status" IN ('SCHEDULED', 'QUEUED', 'RETRYING')
-        AND "available_at" <= ${claimedAt}
-        AND "locked_by_worker_id" IS NULL
-      ORDER BY
+        SELECT "id"
+        FROM "jobs"
+        WHERE "status" IN ('SCHEDULED', 'QUEUED', 'RETRYING')
+          AND "available_at" <= ${claimedAt}
+          AND "locked_by_worker_id" IS NULL
+          AND "attempt_count" < "max_attempts"
+        ORDER BY
         CASE "priority"
           WHEN 'HIGH' THEN 3
           WHEN 'MEDIUM' THEN 2

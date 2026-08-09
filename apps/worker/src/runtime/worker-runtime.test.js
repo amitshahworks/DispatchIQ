@@ -2,8 +2,16 @@
  * @file worker-runtime.test.js
  * @description Unit tests for the DispatchIQ worker runtime coordinator.
  *
- * These tests verify startup, polling, lifecycle state transitions,
- * overlapping-poll prevention, error reporting, and graceful shutdown.
+ * These tests verify worker startup, polling, claim ownership, lifecycle
+ * transitions, overlapping-poll prevention, fail-safe behavior, heartbeat
+ * failure handling, and graceful shutdown.
+ *
+ * Reliability invariant:
+ *
+ * Once a claim has been successfully acquired, the runtime must never silently
+ * abandon it. Any failure that makes persistent ownership uncertain places the
+ * runtime into fail-safe mode so no additional work is claimed and stale-worker
+ * recovery can reconcile the worker and locked jobs.
  */
 
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -36,29 +44,68 @@ vi.mock('./heartbeat.js', () => ({
 const { createWorkerRuntime } = await import('./worker-runtime.js');
 
 /**
+ * Creates a representative claimed job.
+ *
+ * @returns {{
+ *   job: {
+ *     id: string,
+ *     type: string
+ *   },
+ *   attempt: {
+ *     id: string
+ *   }
+ * }} Claimed job fixture.
+ */
+function createClaim() {
+  return {
+    job: {
+      id: 'job-123',
+      type: 'EMAIL',
+    },
+
+    attempt: {
+      id: 'attempt-123',
+    },
+  };
+}
+
+/**
  * Creates a runtime using deterministic timestamps and timer mocks.
  *
  * @param {Partial<Parameters<typeof createWorkerRuntime>[0]>} overrides
- * Optional runtime overrides.
+ * Runtime overrides.
  * @returns {{
  *   runtime: ReturnType<typeof createWorkerRuntime>,
  *   setIntervalMock: ReturnType<typeof vi.fn>,
  *   clearIntervalMock: ReturnType<typeof vi.fn>,
- *   now: ReturnType<typeof vi.fn>
- * }}
+ *   now: ReturnType<typeof vi.fn>,
+ *   processClaim: ReturnType<typeof vi.fn>,
+ *   onError: ReturnType<typeof vi.fn>,
+ *   onFatalError: ReturnType<typeof vi.fn>
+ * }} Runtime test fixture.
  */
 function createRuntime(overrides = {}) {
   const currentTime = new Date('2026-08-06T10:00:00.000Z');
 
   const now = vi.fn(() => currentTime);
+
   const setIntervalMock = vi.fn(() => 'timer-123');
+
   const clearIntervalMock = vi.fn();
+
+  const processClaim = overrides.processClaim ?? vi.fn().mockResolvedValue(undefined);
+
+  const onError = overrides.onError ?? vi.fn();
+
+  const onFatalError = overrides.onFatalError ?? vi.fn();
 
   const runtime = createWorkerRuntime({
     hostname: 'dispatchiq-worker-01',
     pollIntervalMs: 1_000,
     heartbeatIntervalMs: 10_000,
-    processClaim: vi.fn().mockResolvedValue(undefined),
+    processClaim,
+    onError,
+    onFatalError,
     now,
     setIntervalFn: setIntervalMock,
     clearIntervalFn: clearIntervalMock,
@@ -70,6 +117,9 @@ function createRuntime(overrides = {}) {
     setIntervalMock,
     clearIntervalMock,
     now,
+    processClaim,
+    onError,
+    onFatalError,
   };
 }
 
@@ -90,8 +140,11 @@ describe('worker runtime', () => {
     });
 
     heartbeatStopMock.mockResolvedValue(undefined);
+
     setWorkerBusyMock.mockResolvedValue(undefined);
+
     setWorkerAvailableMock.mockResolvedValue(undefined);
+
     stopWorkerInstanceMock.mockResolvedValue(undefined);
   });
 
@@ -126,16 +179,21 @@ describe('worker runtime', () => {
       });
 
       expect(runtime.getWorkerId()).toBe('worker-123');
+
       expect(runtime.isRunning()).toBe(true);
+
+      expect(runtime.isFaulted()).toBe(false);
     });
 
     it('does not register the same runtime more than once', async () => {
       const { runtime } = createRuntime();
 
       const firstWorker = await runtime.start();
+
       const secondWorker = await runtime.start();
 
       expect(startWorkerInstanceMock).toHaveBeenCalledOnce();
+
       expect(secondWorker).toBe(firstWorker);
     });
   });
@@ -143,6 +201,7 @@ describe('worker runtime', () => {
   describe('pollNow', () => {
     it('does nothing before the runtime starts', async () => {
       const processClaim = vi.fn();
+
       const { runtime } = createRuntime({
         processClaim,
       });
@@ -150,6 +209,7 @@ describe('worker runtime', () => {
       await runtime.pollNow();
 
       expect(claimNextJobMock).not.toHaveBeenCalled();
+
       expect(processClaim).not.toHaveBeenCalled();
     });
 
@@ -157,6 +217,7 @@ describe('worker runtime', () => {
       claimNextJobMock.mockResolvedValue(null);
 
       const processClaim = vi.fn();
+
       const { runtime } = createRuntime({
         processClaim,
       });
@@ -170,19 +231,12 @@ describe('worker runtime', () => {
       });
 
       expect(setWorkerBusyMock).not.toHaveBeenCalled();
+
       expect(processClaim).not.toHaveBeenCalled();
     });
 
-    it('processes a claimed job through BUSY and ONLINE states', async () => {
-      const claim = {
-        job: {
-          id: 'job-123',
-          type: 'EMAIL',
-        },
-        attempt: {
-          id: 'attempt-123',
-        },
-      };
+    it('processes a reconciled claim through BUSY and ONLINE states', async () => {
+      const claim = createClaim();
 
       claimNextJobMock.mockResolvedValue(claim);
 
@@ -201,12 +255,17 @@ describe('worker runtime', () => {
       });
 
       expect(processClaim).toHaveBeenCalledOnce();
+
       expect(processClaim).toHaveBeenCalledWith(claim);
 
       expect(setWorkerAvailableMock).toHaveBeenCalledWith({
         workerId: 'worker-123',
         onlineAt: expect.any(Date),
       });
+
+      expect(runtime.isRunning()).toBe(true);
+
+      expect(runtime.isFaulted()).toBe(false);
     });
 
     it('prevents overlapping polling cycles', async () => {
@@ -234,40 +293,12 @@ describe('worker runtime', () => {
       await firstPoll;
     });
 
-    it('reports processor failures and returns the worker to ONLINE', async () => {
-      const error = new Error('Handler execution failed.');
-      const onError = vi.fn();
-
-      claimNextJobMock.mockResolvedValue({
-        job: {
-          id: 'job-123',
-        },
-        attempt: {
-          id: 'attempt-123',
-        },
-      });
-
-      const { runtime } = createRuntime({
-        processClaim: vi.fn().mockRejectedValue(error),
-        onError,
-      });
-
-      await runtime.start();
-      await runtime.pollNow();
-
-      expect(onError).toHaveBeenCalledWith(error);
-
-      expect(setWorkerAvailableMock).toHaveBeenCalledWith({
-        workerId: 'worker-123',
-        onlineAt: expect.any(Date),
-      });
-    });
-
-    it('reports claim failures without terminating the runtime', async () => {
+    it('reports claim failures as recoverable and keeps the runtime healthy', async () => {
       const error = new Error('Database unavailable.');
-      const onError = vi.fn();
 
       claimNextJobMock.mockRejectedValue(error);
+
+      const onError = vi.fn();
 
       const { runtime } = createRuntime({
         onError,
@@ -278,12 +309,152 @@ describe('worker runtime', () => {
       await expect(runtime.pollNow()).resolves.toBeUndefined();
 
       expect(onError).toHaveBeenCalledWith(error);
+
       expect(runtime.isRunning()).toBe(true);
+
+      expect(runtime.isFaulted()).toBe(false);
+
+      expect(setWorkerBusyMock).not.toHaveBeenCalled();
+    });
+
+    it('enters fail-safe mode when BUSY transition fails after a claim', async () => {
+      const claim = createClaim();
+
+      const error = new Error('Worker could not transition to BUSY.');
+
+      claimNextJobMock.mockResolvedValue(claim);
+
+      setWorkerBusyMock.mockRejectedValue(error);
+
+      const processClaim = vi.fn();
+      const onFatalError = vi.fn();
+
+      const { runtime, clearIntervalMock } = createRuntime({
+        processClaim,
+        onFatalError,
+      });
+
+      await runtime.start();
+      await runtime.pollNow();
+
+      expect(processClaim).not.toHaveBeenCalled();
+
+      expect(onFatalError).toHaveBeenCalledWith(error);
+
+      expect(setWorkerAvailableMock).not.toHaveBeenCalled();
+
+      expect(heartbeatStopMock).toHaveBeenCalledOnce();
+
+      expect(clearIntervalMock).toHaveBeenCalledWith('timer-123');
+
+      expect(runtime.isFaulted()).toBe(true);
+
+      expect(runtime.isRunning()).toBe(false);
+    });
+
+    it('enters fail-safe mode when claim processing rejects', async () => {
+      const claim = createClaim();
+
+      const error = new Error('Claim outcome could not be persisted.');
+
+      claimNextJobMock.mockResolvedValue(claim);
+
+      const processClaim = vi.fn().mockRejectedValue(error);
+
+      const onFatalError = vi.fn();
+
+      const { runtime } = createRuntime({
+        processClaim,
+        onFatalError,
+      });
+
+      await runtime.start();
+      await runtime.pollNow();
+
+      expect(processClaim).toHaveBeenCalledWith(claim);
+
+      expect(onFatalError).toHaveBeenCalledWith(error);
+
+      expect(setWorkerAvailableMock).not.toHaveBeenCalled();
+
+      expect(heartbeatStopMock).toHaveBeenCalledOnce();
+
+      expect(runtime.isFaulted()).toBe(true);
+
+      expect(runtime.isRunning()).toBe(false);
+    });
+
+    it('enters fail-safe mode when ONLINE restoration fails after a reconciled claim', async () => {
+      const claim = createClaim();
+
+      const error = new Error('Worker could not return ONLINE.');
+
+      claimNextJobMock.mockResolvedValue(claim);
+
+      setWorkerAvailableMock.mockRejectedValue(error);
+
+      const onFatalError = vi.fn();
+
+      const { runtime } = createRuntime({
+        onFatalError,
+      });
+
+      await runtime.start();
+      await runtime.pollNow();
+
+      expect(onFatalError).toHaveBeenCalledWith(error);
+
+      expect(runtime.isFaulted()).toBe(true);
+
+      expect(runtime.isRunning()).toBe(false);
+
+      expect(heartbeatStopMock).toHaveBeenCalledOnce();
+    });
+
+    it('does not accept additional work after entering fail-safe mode', async () => {
+      claimNextJobMock.mockResolvedValue(createClaim());
+
+      setWorkerBusyMock.mockRejectedValue(new Error('BUSY transition failed.'));
+
+      const { runtime } = createRuntime();
+
+      await runtime.start();
+      await runtime.pollNow();
+
+      claimNextJobMock.mockClear();
+
+      await runtime.pollNow();
+
+      expect(claimNextJobMock).not.toHaveBeenCalled();
+    });
+
+    it('enters fail-safe mode when heartbeat persistence fails', async () => {
+      const onFatalError = vi.fn();
+
+      const { runtime } = createRuntime({
+        onFatalError,
+      });
+
+      await runtime.start();
+
+      const heartbeatOptions = startHeartbeatMock.mock.calls[0][0];
+
+      const heartbeatError = new Error('Heartbeat failed.');
+
+      await heartbeatOptions.onError(heartbeatError);
+
+      expect(onFatalError).toHaveBeenCalledWith(heartbeatError);
+
+      expect(runtime.isFaulted()).toBe(true);
+
+      expect(runtime.isRunning()).toBe(false);
+
+      expect(heartbeatStopMock).toHaveBeenCalledOnce();
     });
   });
 
   describe('stop', () => {
-    it('stops polling and heartbeat before marking the worker offline', async () => {
+    it('stops polling and heartbeat before marking a healthy worker offline', async () => {
       const { runtime, clearIntervalMock } = createRuntime();
 
       await runtime.start();
@@ -300,6 +471,7 @@ describe('worker runtime', () => {
       });
 
       expect(runtime.isRunning()).toBe(false);
+
       expect(runtime.isStopping()).toBe(false);
     });
 
@@ -307,14 +479,7 @@ describe('worker runtime', () => {
       let resolveProcessing;
       let shutdownResolved = false;
 
-      claimNextJobMock.mockResolvedValue({
-        job: {
-          id: 'job-123',
-        },
-        attempt: {
-          id: 'attempt-123',
-        },
-      });
+      claimNextJobMock.mockResolvedValue(createClaim());
 
       const processClaim = vi.fn(
         () =>
@@ -342,6 +507,7 @@ describe('worker runtime', () => {
       await Promise.resolve();
 
       expect(runtime.isStopping()).toBe(true);
+
       expect(shutdownResolved).toBe(false);
 
       resolveProcessing();
@@ -352,7 +518,77 @@ describe('worker runtime', () => {
       expect(setWorkerAvailableMock).not.toHaveBeenCalled();
 
       expect(stopWorkerInstanceMock).toHaveBeenCalledOnce();
+
       expect(shutdownResolved).toBe(true);
+    });
+
+    it('processes a claim that completes while shutdown begins during the claim transaction', async () => {
+      let resolveClaim;
+
+      const claim = createClaim();
+
+      claimNextJobMock.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveClaim = resolve;
+          }),
+      );
+
+      const processClaim = vi.fn().mockResolvedValue(undefined);
+
+      const { runtime } = createRuntime({
+        processClaim,
+      });
+
+      await runtime.start();
+
+      const polling = runtime.pollNow();
+
+      await vi.waitFor(() => {
+        expect(claimNextJobMock).toHaveBeenCalledOnce();
+      });
+
+      const shutdown = runtime.stop();
+
+      expect(runtime.isStopping()).toBe(true);
+
+      /*
+       * The claim transaction finishes after shutdown begins. Persistent
+       * ownership now exists and must still be reconciled.
+       */
+      resolveClaim(claim);
+
+      await polling;
+      await shutdown;
+
+      expect(setWorkerBusyMock).toHaveBeenCalledOnce();
+
+      expect(processClaim).toHaveBeenCalledWith(claim);
+
+      expect(setWorkerAvailableMock).not.toHaveBeenCalled();
+
+      expect(stopWorkerInstanceMock).toHaveBeenCalledOnce();
+    });
+
+    it('does not finalize a faulted worker as OFFLINE so stale recovery can reconcile ownership', async () => {
+      claimNextJobMock.mockResolvedValue(createClaim());
+
+      setWorkerBusyMock.mockRejectedValue(new Error('Worker lifecycle unavailable.'));
+
+      const { runtime } = createRuntime();
+
+      await runtime.start();
+      await runtime.pollNow();
+
+      expect(runtime.isFaulted()).toBe(true);
+
+      await runtime.stop();
+
+      expect(stopWorkerInstanceMock).not.toHaveBeenCalled();
+
+      expect(runtime.isRunning()).toBe(false);
+
+      expect(runtime.isStopping()).toBe(false);
     });
 
     it('supports idempotent shutdown', async () => {
@@ -363,6 +599,7 @@ describe('worker runtime', () => {
       await runtime.stop();
 
       expect(heartbeatStopMock).toHaveBeenCalledOnce();
+
       expect(stopWorkerInstanceMock).toHaveBeenCalledOnce();
     });
 
@@ -372,6 +609,7 @@ describe('worker runtime', () => {
       await expect(runtime.stop()).resolves.toBeUndefined();
 
       expect(stopWorkerInstanceMock).not.toHaveBeenCalled();
+
       expect(runtime.isRunning()).toBe(false);
     });
 
@@ -432,6 +670,30 @@ describe('worker runtime', () => {
           heartbeatIntervalMs: 10_000,
         }),
       ).toThrow('Worker runtime requires a processClaim function.');
+    });
+
+    it('rejects a non-function recoverable error callback', () => {
+      expect(() =>
+        createWorkerRuntime({
+          hostname: 'worker-01',
+          pollIntervalMs: 1_000,
+          heartbeatIntervalMs: 10_000,
+          processClaim: vi.fn(),
+          onError: 'invalid',
+        }),
+      ).toThrow('Worker runtime onError must be a function.');
+    });
+
+    it('rejects a non-function fatal error callback', () => {
+      expect(() =>
+        createWorkerRuntime({
+          hostname: 'worker-01',
+          pollIntervalMs: 1_000,
+          heartbeatIntervalMs: 10_000,
+          processClaim: vi.fn(),
+          onFatalError: 'invalid',
+        }),
+      ).toThrow('Worker runtime onFatalError must be a function.');
     });
   });
 });

@@ -92,6 +92,7 @@ describe('worker process entrypoint', () => {
       pollNow: vi.fn(),
       isRunning: vi.fn(() => true),
       isStopping: vi.fn(() => false),
+      isFaulted: vi.fn(() => false),
       getWorkerId: vi.fn(() => 'worker-123'),
     });
 
@@ -123,7 +124,7 @@ describe('worker process entrypoint', () => {
     });
   });
 
-  it('builds and starts the runtime before creating the job processor', async () => {
+  it('builds the runtime with recoverable and fatal error handling and initializes the processor after registration', async () => {
     const workerProcess = createTestWorkerProcess();
 
     const worker = await workerProcess.start();
@@ -132,20 +133,29 @@ describe('worker process entrypoint', () => {
 
     expect(runtimeFactoryMock).toHaveBeenCalledWith({
       hostname: workerConfig.hostname,
+
       pollIntervalMs: workerConfig.pollIntervalMs,
+
       heartbeatIntervalMs: workerConfig.heartbeatIntervalMs,
+
       processClaim: expect.any(Function),
+
       onError: expect.any(Function),
+
+      onFatalError: expect.any(Function),
     });
 
     expect(runtimeStartMock).toHaveBeenCalledOnce();
 
     expect(processorFactoryMock).toHaveBeenCalledWith({
       workerId: 'worker-123',
+
       handlers: {
         EMAIL: expect.any(Function),
       },
+
       retryBaseDelayMs: workerConfig.retryBaseDelayMs,
+
       retryMaxDelayMs: workerConfig.retryMaxDelayMs,
     });
 
@@ -174,6 +184,54 @@ describe('worker process entrypoint', () => {
     };
 
     await runtimeOptions.processClaim(claim);
+
+    expect(processClaimMock).toHaveBeenCalledWith(claim);
+  });
+
+  it('can initialize the processor through the claim delegate as soon as the runtime exposes the registered worker ID', async () => {
+    const claim = {
+      job: {
+        id: 'job-123',
+      },
+
+      attempt: {
+        id: 'attempt-123',
+      },
+    };
+
+    runtimeStartMock.mockImplementation(async () => {
+      const runtimeOptions = runtimeFactoryMock.mock.calls[0][0];
+
+      /*
+       * Simulate an extremely early claim occurring after runtime worker
+       * registration but before createWorkerProcess.start() resumes.
+       */
+      await runtimeOptions.processClaim(claim);
+
+      return {
+        id: 'worker-123',
+        hostname: workerConfig.hostname,
+        status: 'ONLINE',
+      };
+    });
+
+    const workerProcess = createTestWorkerProcess();
+
+    await workerProcess.start();
+
+    expect(processorFactoryMock).toHaveBeenCalledOnce();
+
+    expect(processorFactoryMock).toHaveBeenCalledWith({
+      workerId: 'worker-123',
+
+      handlers: {
+        EMAIL: expect.any(Function),
+      },
+
+      retryBaseDelayMs: workerConfig.retryBaseDelayMs,
+
+      retryMaxDelayMs: workerConfig.retryMaxDelayMs,
+    });
 
     expect(processClaimMock).toHaveBeenCalledWith(claim);
   });
@@ -420,6 +478,86 @@ describe('worker process entrypoint', () => {
     expect(workerProcess.getRuntime()).toBeNull();
 
     expect(workerProcess.getRecoveryScheduler()).toBeNull();
+  });
+
+  it('initiates controlled shutdown after a fatal runtime error', async () => {
+    const workerProcess = createTestWorkerProcess();
+
+    await workerProcess.start();
+
+    const runtimeOptions = runtimeFactoryMock.mock.calls[0][0];
+
+    runtimeOptions.onFatalError(new Error('Claim ownership became uncertain.'));
+
+    expect(loggerErrorMock).toHaveBeenCalledWith(
+      '[DispatchIQ Worker] Fatal runtime error: Claim ownership became uncertain.',
+    );
+
+    await vi.waitFor(() => {
+      expect(recoverySchedulerStopMock).toHaveBeenCalledOnce();
+
+      expect(runtimeStopMock).toHaveBeenCalledOnce();
+
+      expect(disconnectMock).toHaveBeenCalledOnce();
+    });
+
+    expect(workerProcess.isShuttingDown()).toBe(true);
+
+    expect(workerProcess.isStarted()).toBe(false);
+  });
+
+  it('does not synchronously await shutdown from the fatal runtime callback', async () => {
+    let resolveRuntimeStop;
+
+    runtimeStopMock.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveRuntimeStop = resolve;
+        }),
+    );
+
+    const workerProcess = createTestWorkerProcess();
+
+    await workerProcess.start();
+
+    const runtimeOptions = runtimeFactoryMock.mock.calls[0][0];
+
+    /*
+     * The fatal callback must return immediately. Runtime fail-safe handling may
+     * invoke it while an active poll is still settling, and synchronous shutdown
+     * would otherwise wait on that same poll and deadlock.
+     */
+    expect(() => runtimeOptions.onFatalError(new Error('Fatal runtime failure.'))).not.toThrow();
+
+    await vi.waitFor(() => {
+      expect(runtimeStopMock).toHaveBeenCalledOnce();
+    });
+
+    resolveRuntimeStop();
+
+    await vi.waitFor(() => {
+      expect(disconnectMock).toHaveBeenCalledOnce();
+    });
+  });
+
+  it('deduplicates repeated fatal shutdown requests', async () => {
+    const workerProcess = createTestWorkerProcess();
+
+    await workerProcess.start();
+
+    const runtimeOptions = runtimeFactoryMock.mock.calls[0][0];
+
+    runtimeOptions.onFatalError(new Error('First fatal failure.'));
+
+    runtimeOptions.onFatalError(new Error('Second fatal failure.'));
+
+    await vi.waitFor(() => {
+      expect(runtimeStopMock).toHaveBeenCalledOnce();
+
+      expect(disconnectMock).toHaveBeenCalledOnce();
+    });
+
+    expect(recoverySchedulerStopMock).toHaveBeenCalledOnce();
   });
 });
 

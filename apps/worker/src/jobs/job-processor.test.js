@@ -1,7 +1,14 @@
 /**
  * @file job-processor.test.js
  * @description Unit tests for DispatchIQ claimed-job execution and lifecycle
- * outcome handling.
+ * reconciliation.
+ *
+ * The suite verifies the critical distinction between:
+ *
+ * - normal job-handler failures, which are persisted as RETRYING or
+ *   DEAD_LETTER outcomes; and
+ * - persistence, ownership, configuration, or invariant failures, which must
+ *   reject so the worker runtime can enter fail-safe mode.
  */
 
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -12,7 +19,9 @@ const moveJobToDeadLetterMock = vi.fn();
 
 vi.mock('./worker.repository.js', () => ({
   completeClaimedJob: completeClaimedJobMock,
+
   releaseJobForRetry: releaseJobForRetryMock,
+
   moveJobToDeadLetter: moveJobToDeadLetterMock,
 }));
 
@@ -33,15 +42,20 @@ function createClaim(overrides = {}) {
     job: {
       id: 'job-123',
       type: 'EMAIL',
+
       payload: {
         to: 'amit@example.com',
       },
+
       attemptCount: 1,
       maxAttempts: 3,
+
       ...overrides.job,
     },
+
     attempt: {
       id: 'attempt-123',
+
       ...overrides.attempt,
     },
   };
@@ -50,7 +64,7 @@ function createClaim(overrides = {}) {
 /**
  * Creates a deterministic sequence-based clock.
  *
- * @param {Date[]} dates Dates returned in invocation order.
+ * @param {...Date} dates Dates returned in invocation order.
  * @returns {ReturnType<typeof vi.fn>} Clock function.
  */
 function createClock(...dates) {
@@ -78,7 +92,7 @@ describe('job processor', () => {
   });
 
   describe('successful execution', () => {
-    it('runs the matching handler and marks the job completed', async () => {
+    it('runs the matching handler and persists completion', async () => {
       const startedAt = new Date('2026-08-06T10:00:00.000Z');
 
       const completedAt = new Date('2026-08-06T10:00:02.500Z');
@@ -87,17 +101,20 @@ describe('job processor', () => {
 
       const processClaim = createJobProcessor({
         workerId: 'worker-123',
+
         handlers: {
           EMAIL: emailHandler,
         },
+
         now: createClock(startedAt, completedAt),
       });
 
       const claim = createClaim();
 
-      await processClaim(claim);
+      await expect(processClaim(claim)).resolves.toBeUndefined();
 
       expect(emailHandler).toHaveBeenCalledOnce();
+
       expect(emailHandler).toHaveBeenCalledWith(claim.job);
 
       expect(completeClaimedJobMock).toHaveBeenCalledWith({
@@ -109,6 +126,7 @@ describe('job processor', () => {
       });
 
       expect(releaseJobForRetryMock).not.toHaveBeenCalled();
+
       expect(moveJobToDeadLetterMock).not.toHaveBeenCalled();
     });
 
@@ -119,9 +137,11 @@ describe('job processor', () => {
 
       const processClaim = createJobProcessor({
         workerId: 'worker-123',
+
         handlers: {
           EMAIL: vi.fn().mockResolvedValue(undefined),
         },
+
         now: createClock(startedAt, completedAt),
       });
 
@@ -133,9 +153,38 @@ describe('job processor', () => {
         }),
       );
     });
+
+    it('rejects when completion persistence fails after successful handler execution', async () => {
+      const persistenceError = new Error('Completion persistence unavailable.');
+
+      const emailHandler = vi.fn().mockResolvedValue(undefined);
+
+      completeClaimedJobMock.mockRejectedValue(persistenceError);
+
+      const processClaim = createJobProcessor({
+        workerId: 'worker-123',
+
+        handlers: {
+          EMAIL: emailHandler,
+        },
+      });
+
+      await expect(processClaim(createClaim())).rejects.toBe(persistenceError);
+
+      expect(emailHandler).toHaveBeenCalledOnce();
+
+      expect(completeClaimedJobMock).toHaveBeenCalledOnce();
+
+      /*
+       * Persistence failure must never be reclassified as a handler failure.
+       */
+      expect(releaseJobForRetryMock).not.toHaveBeenCalled();
+
+      expect(moveJobToDeadLetterMock).not.toHaveBeenCalled();
+    });
   });
 
-  describe('retryable failure', () => {
+  describe('retryable execution failure', () => {
     it('schedules a retry when attempts remain', async () => {
       const startedAt = new Date('2026-08-06T10:00:00.000Z');
 
@@ -143,11 +192,14 @@ describe('job processor', () => {
 
       const processClaim = createJobProcessor({
         workerId: 'worker-123',
+
         handlers: {
           EMAIL: vi.fn().mockRejectedValue(new Error('Temporary email failure.')),
         },
+
         retryBaseDelayMs: 2_000,
         retryMaxDelayMs: 60_000,
+
         now: createClock(startedAt, failedAt),
       });
 
@@ -158,19 +210,23 @@ describe('job processor', () => {
         },
       });
 
-      await processClaim(claim);
+      await expect(processClaim(claim)).resolves.toBeUndefined();
 
       expect(releaseJobForRetryMock).toHaveBeenCalledWith({
         jobId: claim.job.id,
         workerId: 'worker-123',
         attemptId: claim.attempt.id,
+
         errorMessage: 'Temporary email failure.',
+
         retryAt: new Date('2026-08-06T10:00:07.000Z'),
+
         failedAt,
         durationMs: 3_000,
       });
 
       expect(completeClaimedJobMock).not.toHaveBeenCalled();
+
       expect(moveJobToDeadLetterMock).not.toHaveBeenCalled();
     });
 
@@ -181,11 +237,14 @@ describe('job processor', () => {
 
       const processClaim = createJobProcessor({
         workerId: 'worker-123',
+
         handlers: {
           EMAIL: vi.fn().mockRejectedValue('Failure'),
         },
+
         retryBaseDelayMs: 10_000,
         retryMaxDelayMs: 30_000,
+
         now: createClock(startedAt, failedAt),
       });
 
@@ -204,9 +263,31 @@ describe('job processor', () => {
         }),
       );
     });
+
+    it('rejects when retry persistence fails', async () => {
+      const persistenceError = new Error('Retry persistence unavailable.');
+
+      releaseJobForRetryMock.mockRejectedValue(persistenceError);
+
+      const processClaim = createJobProcessor({
+        workerId: 'worker-123',
+
+        handlers: {
+          EMAIL: vi.fn().mockRejectedValue(new Error('Temporary handler failure.')),
+        },
+      });
+
+      await expect(processClaim(createClaim())).rejects.toBe(persistenceError);
+
+      expect(releaseJobForRetryMock).toHaveBeenCalledOnce();
+
+      expect(completeClaimedJobMock).not.toHaveBeenCalled();
+
+      expect(moveJobToDeadLetterMock).not.toHaveBeenCalled();
+    });
   });
 
-  describe('exhausted failure', () => {
+  describe('exhausted execution failure', () => {
     it('moves the job to dead letter when no attempts remain', async () => {
       const startedAt = new Date('2026-08-06T10:00:00.000Z');
 
@@ -214,9 +295,11 @@ describe('job processor', () => {
 
       const processClaim = createJobProcessor({
         workerId: 'worker-123',
+
         handlers: {
           WEBHOOK: vi.fn().mockRejectedValue(new Error('Webhook permanently failed.')),
         },
+
         now: createClock(startedAt, failedAt),
       });
 
@@ -228,18 +311,50 @@ describe('job processor', () => {
         },
       });
 
-      await processClaim(claim);
+      await expect(processClaim(claim)).resolves.toBeUndefined();
 
       expect(moveJobToDeadLetterMock).toHaveBeenCalledWith({
         jobId: claim.job.id,
         workerId: 'worker-123',
         attemptId: claim.attempt.id,
+
         errorMessage: 'Webhook permanently failed.',
+
         failedAt,
         durationMs: 4_000,
       });
 
       expect(completeClaimedJobMock).not.toHaveBeenCalled();
+
+      expect(releaseJobForRetryMock).not.toHaveBeenCalled();
+    });
+
+    it('rejects when dead-letter persistence fails', async () => {
+      const persistenceError = new Error('Dead-letter persistence unavailable.');
+
+      moveJobToDeadLetterMock.mockRejectedValue(persistenceError);
+
+      const processClaim = createJobProcessor({
+        workerId: 'worker-123',
+
+        handlers: {
+          EMAIL: vi.fn().mockRejectedValue(new Error('Permanent handler failure.')),
+        },
+      });
+
+      const claim = createClaim({
+        job: {
+          attemptCount: 3,
+          maxAttempts: 3,
+        },
+      });
+
+      await expect(processClaim(claim)).rejects.toBe(persistenceError);
+
+      expect(moveJobToDeadLetterMock).toHaveBeenCalledOnce();
+
+      expect(completeClaimedJobMock).not.toHaveBeenCalled();
+
       expect(releaseJobForRetryMock).not.toHaveBeenCalled();
     });
   });
@@ -275,7 +390,75 @@ describe('job processor', () => {
       ).rejects.toThrow('Job processor requires a claimed job and attempt.');
     });
 
-    it('rejects an unregistered job type', async () => {
+    it('rejects an invalid job identifier', async () => {
+      const handler = vi.fn();
+
+      const processClaim = createJobProcessor({
+        workerId: 'worker-123',
+
+        handlers: {
+          EMAIL: handler,
+        },
+      });
+
+      await expect(
+        processClaim(
+          createClaim({
+            job: {
+              id: '   ',
+            },
+          }),
+        ),
+      ).rejects.toThrow('Claimed job contains an invalid job identifier.');
+
+      expect(handler).not.toHaveBeenCalled();
+    });
+
+    it('rejects an invalid attempt identifier', async () => {
+      const handler = vi.fn();
+
+      const processClaim = createJobProcessor({
+        workerId: 'worker-123',
+
+        handlers: {
+          EMAIL: handler,
+        },
+      });
+
+      await expect(
+        processClaim(
+          createClaim({
+            attempt: {
+              id: '',
+            },
+          }),
+        ),
+      ).rejects.toThrow('Claimed job contains an invalid attempt identifier.');
+
+      expect(handler).not.toHaveBeenCalled();
+    });
+
+    it('rejects an invalid job type', async () => {
+      const processClaim = createJobProcessor({
+        workerId: 'worker-123',
+
+        handlers: {
+          EMAIL: vi.fn(),
+        },
+      });
+
+      await expect(
+        processClaim(
+          createClaim({
+            job: {
+              type: '   ',
+            },
+          }),
+        ),
+      ).rejects.toThrow('Claimed job contains an invalid job type.');
+    });
+
+    it('rejects an unregistered job type without mutating lifecycle state', async () => {
       const processClaim = createJobProcessor({
         workerId: 'worker-123',
         handlers: {},
@@ -292,15 +475,20 @@ describe('job processor', () => {
       ).rejects.toThrow('No worker handler is registered for job type "REPORT_GENERATION".');
 
       expect(completeClaimedJobMock).not.toHaveBeenCalled();
+
       expect(releaseJobForRetryMock).not.toHaveBeenCalled();
+
       expect(moveJobToDeadLetterMock).not.toHaveBeenCalled();
     });
 
     it('rejects an invalid attempt count', async () => {
+      const handler = vi.fn();
+
       const processClaim = createJobProcessor({
         workerId: 'worker-123',
+
         handlers: {
-          EMAIL: vi.fn(),
+          EMAIL: handler,
         },
       });
 
@@ -313,13 +501,18 @@ describe('job processor', () => {
           }),
         ),
       ).rejects.toThrow('Claimed job contains an invalid attemptCount.');
+
+      expect(handler).not.toHaveBeenCalled();
     });
 
     it('rejects an invalid maximum-attempt count', async () => {
+      const handler = vi.fn();
+
       const processClaim = createJobProcessor({
         workerId: 'worker-123',
+
         handlers: {
-          EMAIL: vi.fn(),
+          EMAIL: handler,
         },
       });
 
@@ -332,6 +525,39 @@ describe('job processor', () => {
           }),
         ),
       ).rejects.toThrow('Claimed job contains an invalid maxAttempts.');
+
+      expect(handler).not.toHaveBeenCalled();
+    });
+
+    it('rejects a claim whose attempt count exceeds its maximum', async () => {
+      const handler = vi.fn();
+
+      const processClaim = createJobProcessor({
+        workerId: 'worker-123',
+
+        handlers: {
+          EMAIL: handler,
+        },
+      });
+
+      await expect(
+        processClaim(
+          createClaim({
+            job: {
+              attemptCount: 4,
+              maxAttempts: 3,
+            },
+          }),
+        ),
+      ).rejects.toThrow('Claimed job attemptCount cannot exceed maxAttempts.');
+
+      expect(handler).not.toHaveBeenCalled();
+
+      expect(completeClaimedJobMock).not.toHaveBeenCalled();
+
+      expect(releaseJobForRetryMock).not.toHaveBeenCalled();
+
+      expect(moveJobToDeadLetterMock).not.toHaveBeenCalled();
     });
   });
 
@@ -360,6 +586,57 @@ describe('job processor', () => {
           handlers: [],
         }),
       ).toThrow('Job processor requires a handlers object.');
+    });
+
+    it('rejects a non-function clock', () => {
+      expect(() =>
+        createJobProcessor({
+          workerId: 'worker-123',
+          handlers: {},
+          now: 'invalid',
+        }),
+      ).toThrow('Job processor now must be a function.');
+    });
+
+    it('rejects an invalid start timestamp returned by the clock', async () => {
+      const processClaim = createJobProcessor({
+        workerId: 'worker-123',
+
+        handlers: {
+          EMAIL: vi.fn(),
+        },
+
+        now: vi.fn(() => null),
+      });
+
+      await expect(processClaim(createClaim())).rejects.toThrow(
+        'Job processor clock returned an invalid start timestamp.',
+      );
+    });
+
+    it('rejects an invalid finish timestamp returned by the clock', async () => {
+      const handler = vi.fn().mockResolvedValue(undefined);
+
+      const processClaim = createJobProcessor({
+        workerId: 'worker-123',
+
+        handlers: {
+          EMAIL: handler,
+        },
+
+        now: vi
+          .fn()
+          .mockReturnValueOnce(new Date('2026-08-06T10:00:00.000Z'))
+          .mockReturnValueOnce(null),
+      });
+
+      await expect(processClaim(createClaim())).rejects.toThrow(
+        'Job processor clock returned an invalid finish timestamp.',
+      );
+
+      expect(handler).toHaveBeenCalledOnce();
+
+      expect(completeClaimedJobMock).not.toHaveBeenCalled();
     });
   });
 });
@@ -437,9 +714,11 @@ describe('execution error normalization', () => {
   });
 
   it('returns a fallback for unknown thrown values', () => {
-    expect(normalizeExecutionError({ reason: 'failure' })).toBe(
-      'Job execution failed with an unknown error.',
-    );
+    expect(
+      normalizeExecutionError({
+        reason: 'failure',
+      }),
+    ).toBe('Job execution failed with an unknown error.');
   });
 
   it('returns a fallback for an empty message', () => {

@@ -7,8 +7,9 @@
  * heartbeat persistence, stale-worker recovery, operating-system signals, and
  * Prisma shutdown into one deterministic worker-process lifecycle.
  *
- * Runtime components remain dependency-injected so startup and shutdown
- * behavior can be unit tested without real timers or PostgreSQL connections.
+ * Runtime components remain dependency-injected so startup, fatal-runtime
+ * handling, and graceful shutdown can be tested without real timers or
+ * PostgreSQL connections.
  */
 
 import os from 'node:os';
@@ -175,7 +176,7 @@ export function readWorkerConfig(source = process.env, defaultHostname = os.host
 }
 
 /**
- * Converts an unknown failure into a safe log message.
+ * Converts an unknown failure into a safe process-log message.
  *
  * @param {unknown} error Unknown failure.
  * @returns {string} Loggable message.
@@ -195,17 +196,18 @@ function getErrorMessage(error) {
 /**
  * Creates the DispatchIQ worker-process coordinator.
  *
- * Startup sequence:
+ * Runtime failures are divided into two categories:
  *
- * 1. Construct the worker runtime.
- * 2. Register and start the worker.
- * 3. Create the worker-specific job processor.
- * 4. Create stale-worker recovery business logic.
- * 5. Start automatic stale-worker recovery scheduling.
- * 6. Register graceful operating-system signal handlers.
+ * - recoverable failures are logged while the runtime remains responsible for
+ *   deciding whether work may continue;
+ * - fatal failures indicate uncertain lifecycle or job ownership. They trigger
+ *   one asynchronous controlled shutdown without blocking the runtime's own
+ *   fail-safe transition.
  *
- * Shutdown reverses runtime ownership safely: recovery scheduling stops before
- * worker polling/heartbeat shutdown and Prisma disconnection.
+ * The job processor is initialized lazily but deterministically from the
+ * persistent worker ID exposed by the runtime. Startup also initializes it
+ * eagerly immediately after runtime registration. This removes any dependency
+ * on timer scheduling between worker registration and processor creation.
  *
  * @param {{
  *   config?: ReturnType<typeof readWorkerConfig>,
@@ -250,9 +252,10 @@ export function createWorkerProcess({
   let shuttingDown = false;
   let shutdownPromise = null;
   let signalHandlersRegistered = false;
+  let fatalShutdownRequested = false;
 
   /**
-   * Reports runtime errors without throwing back into timers.
+   * Reports a recoverable runtime error.
    *
    * @param {unknown} error Runtime failure.
    * @returns {void}
@@ -262,10 +265,86 @@ export function createWorkerProcess({
   }
 
   /**
-   * Reports meaningful recovery activity.
+   * Ensures that the worker-specific processor exists.
    *
-   * Empty recovery scans remain silent to avoid producing repetitive logs
-   * during healthy operation.
+   * Runtime registration occurs before the persistent worker ID is known.
+   * Once registration succeeds, the ID is available through either the
+   * process-level worker record or runtime.getWorkerId().
+   *
+   * This helper is idempotent so both eager startup initialization and the
+   * delegated claim path may safely call it.
+   *
+   * @returns {(claim: { job: object, attempt: object }) => Promise<void>}
+   * Initialized processor.
+   * @throws {Error} When a persistent worker ID is unavailable or the factory
+   * does not return a processor function.
+   */
+  function ensureProcessor() {
+    if (processClaim) {
+      return processClaim;
+    }
+
+    const workerId = worker?.id ?? runtime?.getWorkerId?.();
+
+    if (typeof workerId !== 'string' || workerId.trim().length === 0) {
+      throw new Error('Worker job processor cannot initialize before worker registration.');
+    }
+
+    const createdProcessor = processorFactory({
+      workerId,
+      handlers,
+      retryBaseDelayMs: config.retryBaseDelayMs,
+      retryMaxDelayMs: config.retryMaxDelayMs,
+    });
+
+    if (typeof createdProcessor !== 'function') {
+      throw new Error('Worker job processor factory must return a function.');
+    }
+
+    processClaim = createdProcessor;
+
+    return processClaim;
+  }
+
+  /**
+   * Requests asynchronous process shutdown after a fatal runtime failure.
+   *
+   * The callback deliberately does not await `shutdown()`. The runtime invokes
+   * fatal callbacks while it may still own an active poll/execution. Awaiting
+   * shutdown from inside that callback would create a self-deadlock because
+   * graceful shutdown waits for the same runtime activity to settle.
+   *
+   * @param {unknown} error Fatal runtime failure.
+   * @returns {void}
+   */
+  function requestFatalShutdown(error) {
+    logger.error(`[DispatchIQ Worker] Fatal runtime error: ${getErrorMessage(error)}`);
+
+    if (fatalShutdownRequested || shuttingDown) {
+      return;
+    }
+
+    fatalShutdownRequested = true;
+
+    /*
+     * Defer shutdown until the runtime's fatal callback has returned. This
+     * lets fail-safe mode finish clearing active ownership bookkeeping before
+     * shutdown waits for the runtime to settle.
+     */
+    queueMicrotask(() => {
+      void shutdown('RUNTIME_FATAL').catch((shutdownError) => {
+        logger.error(
+          `[DispatchIQ Worker] Fatal shutdown failed: ${getErrorMessage(shutdownError)}`,
+        );
+      });
+    });
+  }
+
+  /**
+   * Reports meaningful stale-worker recovery activity.
+   *
+   * Empty recovery scans remain silent to avoid repetitive healthy-operation
+   * logs.
    *
    * @param {{
    *   workersRecovered?: number,
@@ -291,7 +370,7 @@ export function createWorkerProcess({
   }
 
   /**
-   * Handles process termination through graceful shutdown.
+   * Handles operating-system termination through graceful shutdown.
    *
    * @param {string} signal Operating-system signal.
    * @returns {void}
@@ -321,6 +400,7 @@ export function createWorkerProcess({
     }
 
     processRef.once('SIGINT', sigintHandler);
+
     processRef.once('SIGTERM', sigtermHandler);
 
     signalHandlersRegistered = true;
@@ -378,6 +458,15 @@ export function createWorkerProcess({
   /**
    * Starts the complete worker process.
    *
+   * Startup sequence:
+   *
+   * 1. Construct the runtime with recoverable and fatal error callbacks.
+   * 2. Register/start the persistent worker runtime.
+   * 3. Initialize the worker-specific processor from the registered worker ID.
+   * 4. Construct stale-worker recovery.
+   * 5. Start automatic recovery scheduling.
+   * 6. Register operating-system signal handlers.
+   *
    * @returns {Promise<object>} Registered worker instance.
    */
   async function start() {
@@ -395,35 +484,43 @@ export function createWorkerProcess({
       heartbeatIntervalMs: config.heartbeatIntervalMs,
 
       /*
-       * Runtime construction occurs before worker registration, while the job
-       * processor requires the resulting persistent worker ID. This deferred
-       * delegate bridges that startup dependency safely.
+       * The delegate can initialize the processor itself if a claim arrives
+       * immediately after registration. runtime.getWorkerId() already exposes
+       * the registered ID at that point, so claim processing never depends on
+       * an external timer ordering assumption.
        */
       processClaim: async (claim) => {
-        if (!processClaim) {
-          throw new Error('Worker job processor is not initialized.');
-        }
+        const processor = ensureProcessor();
 
-        await processClaim(claim);
+        await processor(claim);
       },
 
       onError: reportRuntimeError,
+
+      /*
+       * Fatal runtime errors must quarantine the worker and trigger controlled
+       * process shutdown rather than merely being logged.
+       */
+      onFatalError: requestFatalShutdown,
     });
 
     try {
       worker = await runtime.start();
 
-      processClaim = processorFactory({
-        workerId: worker.id,
-        handlers,
-        retryBaseDelayMs: config.retryBaseDelayMs,
-        retryMaxDelayMs: config.retryMaxDelayMs,
-      });
+      /*
+       * Eager initialization catches processor configuration problems during
+       * startup while `ensureProcessor()` in the delegate remains a defensive
+       * race-free fallback.
+       */
+      ensureProcessor();
 
       const recoveryService = recoveryServiceFactory({
         staleAfterMs: config.staleAfterMs,
+
         retryBaseDelayMs: config.retryBaseDelayMs,
+
         retryMaxDelayMs: config.retryMaxDelayMs,
+
         staleWorkerLimit: config.recoveryBatchLimit,
       });
 
@@ -433,6 +530,7 @@ export function createWorkerProcess({
         recoverAllWorkers: recoveryService.recoverAllWorkers,
 
         onError: reportRuntimeError,
+
         onRecovery: reportRecoverySummary,
       });
 
@@ -455,10 +553,13 @@ export function createWorkerProcess({
    *
    * Shutdown ordering matters:
    *
-   * 1. Stop stale-worker recovery so no new recovery transaction starts.
-   * 2. Stop worker polling and heartbeat activity.
-   * 3. Allow runtime-owned active work to settle.
-   * 4. Disconnect Prisma only after database-using components have stopped.
+   * 1. Stop stale-worker recovery.
+   * 2. Stop worker polling/heartbeat activity and settle runtime-owned work.
+   * 3. Disconnect Prisma after all database-using components have stopped.
+   *
+   * The runtime is stopped whenever it exists, even if process startup did not
+   * reach the final `started` flag. This allows partially initialized worker
+   * state and fatal-runtime startup paths to be cleaned up correctly.
    *
    * Concurrent shutdown requests share one promise.
    *
@@ -487,7 +588,7 @@ export function createWorkerProcess({
         }
       }
 
-      if (runtime && started) {
+      if (runtime) {
         try {
           await runtime.stop();
         } catch (error) {

@@ -63,6 +63,27 @@ describe('worker repository', () => {
       expect(logCreateMock).not.toHaveBeenCalled();
     });
 
+    it('excludes jobs that have exhausted their configured execution attempts', async () => {
+      queryRawMock.mockResolvedValue([]);
+
+      await claimNextJob({
+        workerId: 'worker-123',
+        claimedAt: new Date('2026-08-06T10:00:00.000Z'),
+      });
+
+      expect(queryRawMock).toHaveBeenCalledOnce();
+
+      const [queryFragments] = queryRawMock.mock.calls[0];
+
+      const queryText = queryFragments.join(' ');
+
+      expect(queryText).toContain('"attempt_count" < "max_attempts"');
+
+      expect(jobUpdateMock).not.toHaveBeenCalled();
+      expect(attemptCreateMock).not.toHaveBeenCalled();
+      expect(logCreateMock).not.toHaveBeenCalled();
+    });
+
     it('claims a job and creates an execution attempt atomically', async () => {
       const claimedAt = new Date('2026-08-06T10:00:00.000Z');
 
