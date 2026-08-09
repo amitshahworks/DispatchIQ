@@ -23,15 +23,18 @@ const { errorHandler } = await import('./error-handler.js');
 /**
  * Creates a minimal Express response mock supporting chained status/json calls.
  *
+ * @param {{ headersSent?: boolean }} [overrides] Response overrides.
  * @returns {{
  *   locals: Record<string, unknown>,
+ *   headersSent: boolean,
  *   status: ReturnType<typeof vi.fn>,
  *   json: ReturnType<typeof vi.fn>
  * }} Response mock.
  */
-function createResponseMock() {
+function createResponseMock({ headersSent = false } = {}) {
   const response = {
     locals: {},
+    headersSent,
     status: vi.fn(),
     json: vi.fn(),
   };
@@ -62,6 +65,57 @@ function createMalformedJsonError() {
 describe('errorHandler', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+  });
+
+  it('delegates the original error when response headers have already been sent', () => {
+    const error = new Error('Streaming response failed.');
+
+    const req = {
+      requestId: 'request-stream',
+      method: 'GET',
+      originalUrl: '/api/v1/download',
+    };
+
+    const res = createResponseMock({
+      headersSent: true,
+    });
+
+    const next = vi.fn();
+
+    errorHandler(error, req, res, next);
+
+    expect(next).toHaveBeenCalledOnce();
+    expect(next).toHaveBeenCalledWith(error);
+
+    expect(res.status).not.toHaveBeenCalled();
+
+    expect(res.json).not.toHaveBeenCalled();
+
+    expect(loggerErrorMock).not.toHaveBeenCalled();
+  });
+
+  it('does not attempt to serialize an operational error after headers are sent', () => {
+    const error = new AppError('Resource was not found.', 404, {
+      code: 'RESOURCE_NOT_FOUND',
+    });
+
+    const req = {
+      requestId: 'request-operational-stream',
+    };
+
+    const res = createResponseMock({
+      headersSent: true,
+    });
+
+    const next = vi.fn();
+
+    errorHandler(error, req, res, next);
+
+    expect(next).toHaveBeenCalledWith(error);
+
+    expect(res.status).not.toHaveBeenCalled();
+
+    expect(res.json).not.toHaveBeenCalled();
   });
 
   it('returns malformed JSON errors with HTTP 400 and request ID', () => {

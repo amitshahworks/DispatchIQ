@@ -47,7 +47,7 @@ function isMalformedJsonError(error) {
  * @returns {string | undefined} Current request identifier.
  */
 function getRequestId(req, res) {
-  return req.requestId ?? res.locals.requestId;
+  return req.requestId ?? res.locals?.requestId;
 }
 
 /**
@@ -66,18 +66,29 @@ function getRequestId(req, res) {
  * }
  *
  * Operational application errors preserve their configured HTTP status,
- * machine-readable error code, and optional details. Unexpected failures are
- * logged internally with correlation metadata while clients receive only a
- * generic response that does not expose implementation details.
+ * machine-readable error code, and optional client-safe details. Unexpected
+ * failures are logged internally with correlation metadata while clients
+ * receive only a generic response that does not expose implementation
+ * details.
+ *
+ * If response headers have already been sent, this middleware delegates the
+ * error to Express's remaining error-handling chain instead of attempting a
+ * second response. This avoids secondary "headers already sent" failures and
+ * preserves the original error context.
  *
  * @param {unknown} err Unknown thrown error.
  * @param {import('express').Request} req Express request.
  * @param {import('express').Response} res Express response.
  * @param {import('express').NextFunction} next Express next callback.
- * @returns {import('express').Response} JSON error response.
+ * @returns {import('express').Response | void} JSON error response or delegated
+ * error handling when headers have already been sent.
  */
-// eslint-disable-next-line no-unused-vars
 export function errorHandler(err, req, res, next) {
+  if (res.headersSent) {
+    next(err);
+    return;
+  }
+
   const requestId = getRequestId(req, res);
 
   if (isMalformedJsonError(err)) {
@@ -101,6 +112,12 @@ export function errorHandler(err, req, res, next) {
       },
     };
 
+    /*
+     * AppError.details is a public-response field. Callers may populate it
+     * only with information that is explicitly safe for client disclosure.
+     * Internal exceptions, secrets, stack traces, SQL details, credential
+     * material, and raw infrastructure errors must never be stored here.
+     */
     if (err.details !== undefined) {
       body.error.details = err.details;
     }
@@ -111,7 +128,7 @@ export function errorHandler(err, req, res, next) {
   /*
    * Unexpected failures are recorded through structured logging rather than
    * console output. Passing the Error object using Pino's conventional `err`
-   * field enables stack trace and error serialization support.
+   * field enables stack-trace and error serialization support.
    */
   logger.error(
     {
