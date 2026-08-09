@@ -37,6 +37,26 @@ function isMalformedJsonError(error) {
 }
 
 /**
+ * Determines whether an error was produced by Express's body parser because
+ * the request exceeded the configured maximum body size.
+ *
+ * Express/body-parser reports oversized request bodies using HTTP 413 and the
+ * `entity.too.large` error type.
+ *
+ * @param {unknown} error Unknown thrown error.
+ * @returns {boolean} True when the request payload exceeded the body limit.
+ */
+function isPayloadTooLargeError(error) {
+  return (
+    error instanceof Error &&
+    'status' in error &&
+    error.status === 413 &&
+    'type' in error &&
+    error.type === 'entity.too.large'
+  );
+}
+
+/**
  * Resolves the request identifier associated with the current HTTP lifecycle.
  *
  * `req.requestId` is the primary source populated by request-id middleware.
@@ -90,6 +110,17 @@ export function errorHandler(err, req, res, next) {
   }
 
   const requestId = getRequestId(req, res);
+
+  if (isPayloadTooLargeError(err)) {
+    return res.status(413).json({
+      success: false,
+      error: {
+        code: 'PAYLOAD_TOO_LARGE',
+        message: 'Request body exceeds the maximum allowed size.',
+        requestId,
+      },
+    });
+  }
 
   if (isMalformedJsonError(err)) {
     return res.status(HTTP_STATUS.BAD_REQUEST).json({

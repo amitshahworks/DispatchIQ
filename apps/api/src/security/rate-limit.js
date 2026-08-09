@@ -6,28 +6,23 @@
  * request volume, brute-force authentication attempts, credential abuse, and
  * accidental client retry storms.
  *
- * Policies are intentionally defined in one module so limits, response
- * contracts, and operational behavior remain consistent across route modules.
+ * Operational thresholds are sourced from validated environment configuration
+ * so production tuning does not require application code changes.
  *
  * The current implementation uses express-rate-limit's default in-process
- * memory store. This is suitable for the current single API process. A shared
- * external store can be introduced later if the API is horizontally scaled
- * across multiple application instances.
+ * memory store. This remains appropriate while DispatchIQ runs one API
+ * process. A shared external store will be required before horizontally
+ * scaling the API across multiple instances.
  */
 
 import { rateLimit } from 'express-rate-limit';
 
-const TOO_MANY_REQUESTS = 429;
+import { env } from '../config/env.js';
 
-const ONE_MINUTE_MS = 60 * 1_000;
-const FIFTEEN_MINUTES_MS = 15 * ONE_MINUTE_MS;
-const ONE_HOUR_MS = 60 * ONE_MINUTE_MS;
+const TOO_MANY_REQUESTS = 429;
 
 /**
  * Resolves the request identifier associated with a rate-limited request.
- *
- * Request correlation is populated earlier in the Express middleware chain.
- * The response-local value remains a defensive fallback.
  *
  * @param {import('express').Request} req Express request.
  * @param {import('express').Response} res Express response.
@@ -39,11 +34,6 @@ function getRequestId(req, res) {
 
 /**
  * Creates a DispatchIQ rate limiter with the standard API error contract.
- *
- * Rate-limit responses deliberately use the same `{ success, error }` shape
- * used by centralized application error handling. This keeps client behavior
- * predictable even though express-rate-limit terminates the request before it
- * reaches controllers.
  *
  * @param {{
  *   windowMs: number,
@@ -81,11 +71,6 @@ export function createRateLimiter({
     windowMs,
     limit,
 
-    /*
-     * Standards-based RateLimit response headers allow well-behaved clients
-     * to understand remaining quota and retry timing without relying on
-     * deprecated X-RateLimit-* headers.
-     */
     standardHeaders: 'draft-8',
     legacyHeaders: false,
 
@@ -94,9 +79,11 @@ export function createRateLimiter({
     handler(req, res) {
       return res.status(TOO_MANY_REQUESTS).json({
         success: false,
+
         error: {
           code,
           message,
+
           requestId: getRequestId(req, res),
         },
       });
@@ -105,58 +92,95 @@ export function createRateLimiter({
 }
 
 /**
- * General API protection.
+ * Creates the complete DispatchIQ rate-limit policy set.
  *
- * This limiter protects the complete HTTP surface from accidental retry loops,
- * aggressive scraping, and basic volumetric abuse while still allowing normal
- * application traffic.
+ * The factory exists so policy-to-configuration mapping can be tested
+ * independently while production uses the validated singleton environment
+ * configuration.
+ *
+ * @param {{
+ *   API_RATE_LIMIT_WINDOW_MS: number,
+ *   API_RATE_LIMIT_MAX_REQUESTS: number,
+ *   LOGIN_RATE_LIMIT_WINDOW_MS: number,
+ *   LOGIN_RATE_LIMIT_MAX_REQUESTS: number,
+ *   REGISTRATION_RATE_LIMIT_WINDOW_MS: number,
+ *   REGISTRATION_RATE_LIMIT_MAX_REQUESTS: number,
+ *   REFRESH_RATE_LIMIT_WINDOW_MS: number,
+ *   REFRESH_RATE_LIMIT_MAX_REQUESTS: number
+ * }} config Validated rate-limit configuration.
+ * @returns {{
+ *   apiRateLimiter: import('express').RequestHandler,
+ *   loginRateLimiter: import('express').RequestHandler,
+ *   registrationRateLimiter: import('express').RequestHandler,
+ *   refreshTokenRateLimiter: import('express').RequestHandler
+ * }} Configured limiter set.
  */
-export const apiRateLimiter = createRateLimiter({
-  windowMs: ONE_MINUTE_MS,
-  limit: 120,
-  code: 'API_RATE_LIMIT_EXCEEDED',
-  message: 'Too many requests. Please try again shortly.',
-});
+export function createRateLimitPolicies(config) {
+  return {
+    /**
+     * General API protection.
+     */
+    apiRateLimiter: createRateLimiter({
+      windowMs: config.API_RATE_LIMIT_WINDOW_MS,
 
-/**
- * Login brute-force protection.
- *
- * Successful authentication attempts are excluded from the counter so normal
- * repeated use does not consume the failure budget. Failed login attempts
- * continue to count toward the limit.
- */
-export const loginRateLimiter = createRateLimiter({
-  windowMs: FIFTEEN_MINUTES_MS,
-  limit: 10,
-  code: 'LOGIN_RATE_LIMIT_EXCEEDED',
-  message: 'Too many login attempts. Please try again later.',
-  skipSuccessfulRequests: true,
-});
+      limit: config.API_RATE_LIMIT_MAX_REQUESTS,
 
-/**
- * Registration abuse protection.
- *
- * Account creation receives a significantly lower request allowance than
- * ordinary API traffic because legitimate clients rarely need to create many
- * accounts from one source within a short period.
- */
-export const registrationRateLimiter = createRateLimiter({
-  windowMs: ONE_HOUR_MS,
-  limit: 5,
-  code: 'REGISTRATION_RATE_LIMIT_EXCEEDED',
-  message: 'Too many registration attempts. Please try again later.',
-});
+      code: 'API_RATE_LIMIT_EXCEEDED',
 
-/**
- * Refresh-token endpoint protection.
- *
- * Refresh requests are legitimate recurring traffic, so the allowance is
- * higher than login or registration while still preventing tight retry loops
- * involving invalid or expired refresh tokens.
- */
-export const refreshTokenRateLimiter = createRateLimiter({
-  windowMs: FIFTEEN_MINUTES_MS,
-  limit: 60,
-  code: 'REFRESH_RATE_LIMIT_EXCEEDED',
-  message: 'Too many token refresh requests. Please try again later.',
-});
+      message: 'Too many requests. Please try again shortly.',
+    }),
+
+    /**
+     * Login brute-force protection.
+     *
+     * Successful authentication attempts are excluded from the counter.
+     */
+    loginRateLimiter: createRateLimiter({
+      windowMs: config.LOGIN_RATE_LIMIT_WINDOW_MS,
+
+      limit: config.LOGIN_RATE_LIMIT_MAX_REQUESTS,
+
+      code: 'LOGIN_RATE_LIMIT_EXCEEDED',
+
+      message: 'Too many login attempts. Please try again later.',
+
+      skipSuccessfulRequests: true,
+    }),
+
+    /**
+     * Registration abuse protection.
+     */
+    registrationRateLimiter: createRateLimiter({
+      windowMs: config.REGISTRATION_RATE_LIMIT_WINDOW_MS,
+
+      limit: config.REGISTRATION_RATE_LIMIT_MAX_REQUESTS,
+
+      code: 'REGISTRATION_RATE_LIMIT_EXCEEDED',
+
+      message: 'Too many registration attempts. Please try again later.',
+    }),
+
+    /**
+     * Refresh-token endpoint protection.
+     */
+    refreshTokenRateLimiter: createRateLimiter({
+      windowMs: config.REFRESH_RATE_LIMIT_WINDOW_MS,
+
+      limit: config.REFRESH_RATE_LIMIT_MAX_REQUESTS,
+
+      code: 'REFRESH_RATE_LIMIT_EXCEEDED',
+
+      message: 'Too many token refresh requests. Please try again later.',
+    }),
+  };
+}
+
+const rateLimitPolicies = createRateLimitPolicies(env);
+
+export const apiRateLimiter = rateLimitPolicies.apiRateLimiter;
+
+export const loginRateLimiter = rateLimitPolicies.loginRateLimiter;
+
+export const registrationRateLimiter = rateLimitPolicies.registrationRateLimiter;
+
+export const refreshTokenRateLimiter = rateLimitPolicies.refreshTokenRateLimiter;

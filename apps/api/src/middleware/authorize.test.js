@@ -1,6 +1,7 @@
 /**
  * @file authorize.test.js
- * @description Unit tests for DispatchIQ role-based authorization middleware.
+ * @description Unit tests for DispatchIQ role-based authorization middleware,
+ * including route-configuration validation and runtime access decisions.
  */
 
 import { describe, expect, it, vi } from 'vitest';
@@ -126,10 +127,35 @@ describe('authorize middleware', () => {
     );
 
     expect(next).toHaveBeenCalledTimes(1);
+
     expect(next.mock.calls[0][0]).toBeInstanceOf(Error);
   });
 
   it('throws during route setup when no permitted roles are provided', () => {
     expect(() => authorize()).toThrow('authorize() requires at least one permitted role.');
+  });
+
+  it('throws during route setup when an unsupported role is provided', () => {
+    expect(() => authorize('SUPER_ADMIN')).toThrow(
+      'authorize() received unsupported role "SUPER_ADMIN".',
+    );
+  });
+
+  it('rejects configuration when any role in a permitted-role list is unsupported', () => {
+    expect(() => authorize('ADMIN', 'SUPER_ADMIN', 'USER')).toThrow(
+      'authorize() received unsupported role "SUPER_ADMIN".',
+    );
+  });
+
+  it('rejects an empty role name during route setup', () => {
+    expect(() => authorize('')).toThrow('authorize() received unsupported role "".');
+  });
+
+  it('rejects role names with incorrect casing during route setup', () => {
+    expect(() => authorize('admin')).toThrow('authorize() received unsupported role "admin".');
+  });
+
+  it('rejects non-string role configuration', () => {
+    expect(() => authorize(null)).toThrow('authorize() received unsupported role "null".');
   });
 });

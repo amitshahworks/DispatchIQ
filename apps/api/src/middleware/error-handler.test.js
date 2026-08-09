@@ -62,6 +62,23 @@ function createMalformedJsonError() {
   return error;
 }
 
+/**
+ * Creates an Express-style oversized request-body parser error.
+ *
+ * Express/body-parser identifies requests exceeding the configured body limit
+ * using HTTP 413 and the `entity.too.large` parser error type.
+ *
+ * @returns {Error & { status: number, type: string }} Parser error.
+ */
+function createPayloadTooLargeError() {
+  const error = new Error('request entity too large');
+
+  error.status = 413;
+  error.type = 'entity.too.large';
+
+  return error;
+}
+
 describe('errorHandler', () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -139,6 +156,45 @@ describe('errorHandler', () => {
     });
 
     expect(loggerErrorMock).not.toHaveBeenCalled();
+  });
+
+  it('returns oversized request errors with HTTP 413 and request ID', () => {
+    const req = {
+      requestId: 'request-large-body',
+    };
+
+    const res = createResponseMock();
+
+    errorHandler(createPayloadTooLargeError(), req, res, vi.fn());
+
+    expect(res.status).toHaveBeenCalledWith(413);
+
+    expect(res.json).toHaveBeenCalledWith({
+      success: false,
+      error: {
+        code: 'PAYLOAD_TOO_LARGE',
+        message: 'Request body exceeds the maximum allowed size.',
+        requestId: 'request-large-body',
+      },
+    });
+
+    expect(loggerErrorMock).not.toHaveBeenCalled();
+  });
+
+  it('does not expose parser implementation details for oversized requests', () => {
+    const req = {
+      requestId: 'request-large-body-safe',
+    };
+
+    const res = createResponseMock();
+
+    errorHandler(createPayloadTooLargeError(), req, res, vi.fn());
+
+    const responseBody = res.json.mock.calls[0][0];
+
+    expect(responseBody.error.message).not.toContain('request entity too large');
+
+    expect(responseBody.error).not.toHaveProperty('type');
   });
 
   it('returns operational AppErrors using their configured status and code', () => {

@@ -1,7 +1,8 @@
 /**
  * @file env.test.js
  * @description Tests DispatchIQ API environment parsing, normalization,
- * defaults, immutability, and security-sensitive configuration validation.
+ * defaults, immutability, networking, rate limiting, and security-sensitive
+ * configuration validation.
  */
 
 import { describe, expect, it } from 'vitest';
@@ -19,33 +20,104 @@ describe('parseEnv', () => {
     expect(config).toEqual({
       NODE_ENV: 'development',
       PORT: 3000,
+
       CORS_ORIGIN: 'http://localhost:5173',
+
+      TRUST_PROXY_HOPS: 0,
+
       JWT_ACCESS_SECRET: VALID_JWT_SECRET,
+
       JWT_ACCESS_EXPIRES_IN: '15m',
+
       REFRESH_TOKEN_EXPIRES_DAYS: 7,
+
       BCRYPT_ROUNDS: 12,
+
+      API_RATE_LIMIT_WINDOW_MS: 60_000,
+
+      API_RATE_LIMIT_MAX_REQUESTS: 120,
+
+      LOGIN_RATE_LIMIT_WINDOW_MS: 900_000,
+
+      LOGIN_RATE_LIMIT_MAX_REQUESTS: 10,
+
+      REGISTRATION_RATE_LIMIT_WINDOW_MS: 3_600_000,
+
+      REGISTRATION_RATE_LIMIT_MAX_REQUESTS: 5,
+
+      REFRESH_RATE_LIMIT_WINDOW_MS: 900_000,
+
+      REFRESH_RATE_LIMIT_MAX_REQUESTS: 60,
     });
   });
 
   it('normalizes supplied environment values', () => {
     const config = parseEnv({
       NODE_ENV: 'production',
+
       PORT: '4000',
+
       CORS_ORIGIN: 'https://dispatchiq.example.com',
+
+      TRUST_PROXY_HOPS: '1',
+
       JWT_ACCESS_SECRET: VALID_JWT_SECRET,
+
       JWT_ACCESS_EXPIRES_IN: '30m',
+
       REFRESH_TOKEN_EXPIRES_DAYS: '14',
+
       BCRYPT_ROUNDS: '13',
+
+      API_RATE_LIMIT_WINDOW_MS: '120000',
+
+      API_RATE_LIMIT_MAX_REQUESTS: '240',
+
+      LOGIN_RATE_LIMIT_WINDOW_MS: '600000',
+
+      LOGIN_RATE_LIMIT_MAX_REQUESTS: '8',
+
+      REGISTRATION_RATE_LIMIT_WINDOW_MS: '1800000',
+
+      REGISTRATION_RATE_LIMIT_MAX_REQUESTS: '4',
+
+      REFRESH_RATE_LIMIT_WINDOW_MS: '300000',
+
+      REFRESH_RATE_LIMIT_MAX_REQUESTS: '30',
     });
 
     expect(config).toEqual({
       NODE_ENV: 'production',
+
       PORT: 4000,
+
       CORS_ORIGIN: 'https://dispatchiq.example.com',
+
+      TRUST_PROXY_HOPS: 1,
+
       JWT_ACCESS_SECRET: VALID_JWT_SECRET,
+
       JWT_ACCESS_EXPIRES_IN: '30m',
+
       REFRESH_TOKEN_EXPIRES_DAYS: 14,
+
       BCRYPT_ROUNDS: 13,
+
+      API_RATE_LIMIT_WINDOW_MS: 120_000,
+
+      API_RATE_LIMIT_MAX_REQUESTS: 240,
+
+      LOGIN_RATE_LIMIT_WINDOW_MS: 600_000,
+
+      LOGIN_RATE_LIMIT_MAX_REQUESTS: 8,
+
+      REGISTRATION_RATE_LIMIT_WINDOW_MS: 1_800_000,
+
+      REGISTRATION_RATE_LIMIT_MAX_REQUESTS: 4,
+
+      REFRESH_RATE_LIMIT_WINDOW_MS: 300_000,
+
+      REFRESH_RATE_LIMIT_MAX_REQUESTS: 30,
     });
   });
 
@@ -53,6 +125,7 @@ describe('parseEnv', () => {
     expect(() =>
       parseEnv({
         NODE_ENV: 'staging',
+
         JWT_ACCESS_SECRET: VALID_JWT_SECRET,
       }),
     ).toThrow('Invalid environment configuration.');
@@ -62,6 +135,7 @@ describe('parseEnv', () => {
     expect(() =>
       parseEnv({
         PORT: '0',
+
         JWT_ACCESS_SECRET: VALID_JWT_SECRET,
       }),
     ).toThrow('Invalid environment configuration.');
@@ -71,6 +145,7 @@ describe('parseEnv', () => {
     expect(() =>
       parseEnv({
         PORT: '65536',
+
         JWT_ACCESS_SECRET: VALID_JWT_SECRET,
       }),
     ).toThrow('Invalid environment configuration.');
@@ -79,6 +154,7 @@ describe('parseEnv', () => {
   it('accepts the highest valid TCP port', () => {
     const config = parseEnv({
       PORT: '65535',
+
       JWT_ACCESS_SECRET: VALID_JWT_SECRET,
     });
 
@@ -89,6 +165,7 @@ describe('parseEnv', () => {
     expect(() =>
       parseEnv({
         CORS_ORIGIN: 'ftp://dispatchiq.example.com',
+
         JWT_ACCESS_SECRET: VALID_JWT_SECRET,
       }),
     ).toThrow('Invalid environment configuration.');
@@ -98,6 +175,7 @@ describe('parseEnv', () => {
     expect(() =>
       parseEnv({
         CORS_ORIGIN: 'https://dispatchiq.example.com/dashboard',
+
         JWT_ACCESS_SECRET: VALID_JWT_SECRET,
       }),
     ).toThrow('Invalid environment configuration.');
@@ -106,16 +184,58 @@ describe('parseEnv', () => {
   it('accepts an HTTP origin with an explicit port', () => {
     const config = parseEnv({
       CORS_ORIGIN: 'https://dispatchiq.example.com:8443',
+
       JWT_ACCESS_SECRET: VALID_JWT_SECRET,
     });
 
     expect(config.CORS_ORIGIN).toBe('https://dispatchiq.example.com:8443');
   });
 
+  describe('trusted proxy configuration', () => {
+    it('defaults to no trusted proxy hops', () => {
+      const config = parseEnv({
+        JWT_ACCESS_SECRET: VALID_JWT_SECRET,
+      });
+
+      expect(config.TRUST_PROXY_HOPS).toBe(0);
+    });
+
+    it('accepts a configured trusted proxy hop count', () => {
+      const config = parseEnv({
+        TRUST_PROXY_HOPS: '1',
+
+        JWT_ACCESS_SECRET: VALID_JWT_SECRET,
+      });
+
+      expect(config.TRUST_PROXY_HOPS).toBe(1);
+    });
+
+    it('rejects a negative trusted proxy hop count', () => {
+      expect(() =>
+        parseEnv({
+          TRUST_PROXY_HOPS: '-1',
+
+          JWT_ACCESS_SECRET: VALID_JWT_SECRET,
+        }),
+      ).toThrow('Invalid environment configuration.');
+    });
+
+    it('rejects an excessive trusted proxy hop count', () => {
+      expect(() =>
+        parseEnv({
+          TRUST_PROXY_HOPS: '11',
+
+          JWT_ACCESS_SECRET: VALID_JWT_SECRET,
+        }),
+      ).toThrow('Invalid environment configuration.');
+    });
+  });
+
   it('rejects a malformed JWT access-token lifetime', () => {
     expect(() =>
       parseEnv({
         JWT_ACCESS_SECRET: VALID_JWT_SECRET,
+
         JWT_ACCESS_EXPIRES_IN: 'tomorrow',
       }),
     ).toThrow('Invalid environment configuration.');
@@ -125,6 +245,7 @@ describe('parseEnv', () => {
     expect(() =>
       parseEnv({
         JWT_ACCESS_SECRET: VALID_JWT_SECRET,
+
         JWT_ACCESS_EXPIRES_IN: '0m',
       }),
     ).toThrow('Invalid environment configuration.');
@@ -134,6 +255,7 @@ describe('parseEnv', () => {
     for (const duration of ['30s', '15m', '2h', '7d']) {
       const config = parseEnv({
         JWT_ACCESS_SECRET: VALID_JWT_SECRET,
+
         JWT_ACCESS_EXPIRES_IN: duration,
       });
 
@@ -145,6 +267,7 @@ describe('parseEnv', () => {
     expect(() =>
       parseEnv({
         JWT_ACCESS_SECRET: VALID_JWT_SECRET,
+
         REFRESH_TOKEN_EXPIRES_DAYS: '0',
       }),
     ).toThrow('Invalid environment configuration.');
@@ -154,6 +277,7 @@ describe('parseEnv', () => {
     expect(() =>
       parseEnv({
         JWT_ACCESS_SECRET: VALID_JWT_SECRET,
+
         REFRESH_TOKEN_EXPIRES_DAYS: '91',
       }),
     ).toThrow('Invalid environment configuration.');
@@ -162,6 +286,7 @@ describe('parseEnv', () => {
   it('accepts the maximum refresh-token lifetime', () => {
     const config = parseEnv({
       JWT_ACCESS_SECRET: VALID_JWT_SECRET,
+
       REFRESH_TOKEN_EXPIRES_DAYS: '90',
     });
 
@@ -180,6 +305,7 @@ describe('parseEnv', () => {
     expect(() =>
       parseEnv({
         JWT_ACCESS_SECRET: VALID_JWT_SECRET,
+
         BCRYPT_ROUNDS: '9',
       }),
     ).toThrow('Invalid environment configuration.');
@@ -189,9 +315,62 @@ describe('parseEnv', () => {
     expect(() =>
       parseEnv({
         JWT_ACCESS_SECRET: VALID_JWT_SECRET,
+
         BCRYPT_ROUNDS: '15',
       }),
     ).toThrow('Invalid environment configuration.');
+  });
+
+  describe('rate-limit configuration', () => {
+    it.each([
+      'API_RATE_LIMIT_WINDOW_MS',
+      'LOGIN_RATE_LIMIT_WINDOW_MS',
+      'REGISTRATION_RATE_LIMIT_WINDOW_MS',
+      'REFRESH_RATE_LIMIT_WINDOW_MS',
+    ])('rejects an invalid %s window', (variableName) => {
+      expect(() =>
+        parseEnv({
+          JWT_ACCESS_SECRET: VALID_JWT_SECRET,
+
+          [variableName]: '0',
+        }),
+      ).toThrow('Invalid environment configuration.');
+    });
+
+    it.each([
+      'API_RATE_LIMIT_MAX_REQUESTS',
+      'LOGIN_RATE_LIMIT_MAX_REQUESTS',
+      'REGISTRATION_RATE_LIMIT_MAX_REQUESTS',
+      'REFRESH_RATE_LIMIT_MAX_REQUESTS',
+    ])('rejects an invalid %s allowance', (variableName) => {
+      expect(() =>
+        parseEnv({
+          JWT_ACCESS_SECRET: VALID_JWT_SECRET,
+
+          [variableName]: '0',
+        }),
+      ).toThrow('Invalid environment configuration.');
+    });
+
+    it('rejects a rate-limit window above one day', () => {
+      expect(() =>
+        parseEnv({
+          JWT_ACCESS_SECRET: VALID_JWT_SECRET,
+
+          API_RATE_LIMIT_WINDOW_MS: '86400001',
+        }),
+      ).toThrow('Invalid environment configuration.');
+    });
+
+    it('rejects an excessive rate-limit allowance', () => {
+      expect(() =>
+        parseEnv({
+          JWT_ACCESS_SECRET: VALID_JWT_SECRET,
+
+          API_RATE_LIMIT_MAX_REQUESTS: '100001',
+        }),
+      ).toThrow('Invalid environment configuration.');
+    });
   });
 
   it('returns an immutable configuration object', () => {

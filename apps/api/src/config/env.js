@@ -1,13 +1,12 @@
 /**
  * @file env.js
  * @description Validates, normalizes, and freezes all environment variables
- * required by the DispatchIQ API. This module is the single source of truth
- * for runtime configuration and should be imported wherever configuration
- * values are required.
+ * required by the DispatchIQ API.
  *
- * Configuration is validated during application startup so the API fails
- * fast when mandatory variables are missing or invalid, preventing undefined
- * runtime behavior later in the request lifecycle.
+ * This module is the single source of truth for API runtime configuration.
+ * Configuration is validated during application startup so invalid security,
+ * authentication, networking, or rate-limit settings fail fast rather than
+ * creating ambiguous runtime behavior.
  */
 
 import 'dotenv/config';
@@ -17,11 +16,19 @@ import { z } from 'zod';
 const MAX_PORT = 65_535;
 const MAX_REFRESH_TOKEN_EXPIRES_DAYS = 90;
 
+const MAX_TRUST_PROXY_HOPS = 10;
+
+const MIN_RATE_LIMIT_WINDOW_MS = 1_000;
+const MAX_RATE_LIMIT_WINDOW_MS = 24 * 60 * 60 * 1_000;
+
+const MAX_RATE_LIMIT_REQUESTS = 100_000;
+
 /*
  * Access-token lifetimes intentionally use a small explicit grammar instead
  * of accepting arbitrary jsonwebtoken/ms duration syntax.
  *
  * Supported units:
+ *
  * - s: seconds
  * - m: minutes
  * - h: hours
@@ -58,6 +65,48 @@ function isHttpOrigin(value) {
 }
 
 /**
+ * Creates validation for a rate-limit window expressed in milliseconds.
+ *
+ * The lower bound prevents accidental sub-second limiter configuration. The
+ * upper bound keeps an in-memory limiter from retaining counters for
+ * unexpectedly long periods due to configuration mistakes.
+ *
+ * @param {number} defaultValue Default window in milliseconds.
+ * @param {string} variableName Environment-variable name.
+ * @returns {import('zod').ZodDefault} Rate-limit window schema.
+ */
+function createRateLimitWindowSchema(defaultValue, variableName) {
+  return z.coerce
+    .number()
+    .int()
+    .min(
+      MIN_RATE_LIMIT_WINDOW_MS,
+      `${variableName} must be at least ${MIN_RATE_LIMIT_WINDOW_MS} milliseconds.`,
+    )
+    .max(
+      MAX_RATE_LIMIT_WINDOW_MS,
+      `${variableName} cannot exceed ${MAX_RATE_LIMIT_WINDOW_MS} milliseconds.`,
+    )
+    .default(defaultValue);
+}
+
+/**
+ * Creates validation for a rate-limit request allowance.
+ *
+ * @param {number} defaultValue Default request allowance.
+ * @param {string} variableName Environment-variable name.
+ * @returns {import('zod').ZodDefault} Request-limit schema.
+ */
+function createRateLimitRequestSchema(defaultValue, variableName) {
+  return z.coerce
+    .number()
+    .int()
+    .min(1, `${variableName} must be at least 1.`)
+    .max(MAX_RATE_LIMIT_REQUESTS, `${variableName} cannot exceed ${MAX_RATE_LIMIT_REQUESTS}.`)
+    .default(defaultValue);
+}
+
+/**
  * Runtime environment validation schema.
  */
 const envSchema = z.object({
@@ -68,10 +117,6 @@ const envSchema = z.object({
 
   /**
    * HTTP server port.
-   *
-   * TCP/UDP ports are limited to the unsigned 16-bit range. Port zero is
-   * intentionally rejected because DispatchIQ expects an explicitly usable
-   * listening port rather than operating-system-assigned ephemeral binding.
    */
   PORT: z.coerce
     .number()
@@ -91,10 +136,27 @@ const envSchema = z.object({
     .default('http://localhost:5173'),
 
   /**
-   * Secret used to sign JWT access tokens.
+   * Number of trusted reverse-proxy hops between the client and DispatchIQ.
    *
-   * Production deployments should use a long, cryptographically secure,
-   * randomly generated secret.
+   * 0 means DispatchIQ is directly exposed and forwarded client-address
+   * headers are not trusted.
+   *
+   * 1 means exactly one trusted proxy/load balancer is expected in front of
+   * the application.
+   *
+   * The value must match the real deployment topology because Express uses
+   * this setting when resolving `req.ip`, which is also used by IP-based
+   * rate limiting.
+   */
+  TRUST_PROXY_HOPS: z.coerce
+    .number()
+    .int()
+    .min(0, 'TRUST_PROXY_HOPS cannot be negative.')
+    .max(MAX_TRUST_PROXY_HOPS, `TRUST_PROXY_HOPS cannot exceed ${MAX_TRUST_PROXY_HOPS}.`)
+    .default(0),
+
+  /**
+   * Secret used to sign JWT access tokens.
    */
   JWT_ACCESS_SECRET: z
     .string()
@@ -105,6 +167,7 @@ const envSchema = z.object({
    * JWT access-token lifetime.
    *
    * Examples:
+   *
    * - 30s
    * - 15m
    * - 1h
@@ -121,9 +184,6 @@ const envSchema = z.object({
 
   /**
    * Number of days a refresh token remains valid.
-   *
-   * The upper bound prevents configuration mistakes from creating
-   * unexpectedly long-lived reusable session credentials.
    */
   REFRESH_TOKEN_EXPIRES_DAYS: z.coerce
     .number()
@@ -137,10 +197,6 @@ const envSchema = z.object({
 
   /**
    * bcrypt cost factor used when hashing passwords.
-   *
-   * Higher values increase security at the cost of CPU time. The allowed
-   * range keeps development responsive while preventing accidentally weak
-   * or operationally excessive values.
    */
   BCRYPT_ROUNDS: z.coerce
     .number()
@@ -148,6 +204,61 @@ const envSchema = z.object({
     .min(10, 'BCRYPT_ROUNDS must be at least 10.')
     .max(14, 'BCRYPT_ROUNDS cannot exceed 14.')
     .default(12),
+
+  /**
+   * Global client API rate-limit window.
+   */
+  API_RATE_LIMIT_WINDOW_MS: createRateLimitWindowSchema(60_000, 'API_RATE_LIMIT_WINDOW_MS'),
+
+  /**
+   * Maximum global API requests per client during one window.
+   */
+  API_RATE_LIMIT_MAX_REQUESTS: createRateLimitRequestSchema(120, 'API_RATE_LIMIT_MAX_REQUESTS'),
+
+  /**
+   * Login brute-force protection window.
+   */
+  LOGIN_RATE_LIMIT_WINDOW_MS: createRateLimitWindowSchema(
+    15 * 60_000,
+    'LOGIN_RATE_LIMIT_WINDOW_MS',
+  ),
+
+  /**
+   * Maximum counted failed login attempts per client during one window.
+   */
+  LOGIN_RATE_LIMIT_MAX_REQUESTS: createRateLimitRequestSchema(10, 'LOGIN_RATE_LIMIT_MAX_REQUESTS'),
+
+  /**
+   * Registration abuse-protection window.
+   */
+  REGISTRATION_RATE_LIMIT_WINDOW_MS: createRateLimitWindowSchema(
+    60 * 60_000,
+    'REGISTRATION_RATE_LIMIT_WINDOW_MS',
+  ),
+
+  /**
+   * Maximum registration attempts per client during one window.
+   */
+  REGISTRATION_RATE_LIMIT_MAX_REQUESTS: createRateLimitRequestSchema(
+    5,
+    'REGISTRATION_RATE_LIMIT_MAX_REQUESTS',
+  ),
+
+  /**
+   * Refresh-token endpoint protection window.
+   */
+  REFRESH_RATE_LIMIT_WINDOW_MS: createRateLimitWindowSchema(
+    15 * 60_000,
+    'REFRESH_RATE_LIMIT_WINDOW_MS',
+  ),
+
+  /**
+   * Maximum refresh requests per client during one window.
+   */
+  REFRESH_RATE_LIMIT_MAX_REQUESTS: createRateLimitRequestSchema(
+    60,
+    'REFRESH_RATE_LIMIT_MAX_REQUESTS',
+  ),
 });
 
 /**
@@ -156,15 +267,8 @@ const envSchema = z.object({
  *
  * @param {NodeJS.ProcessEnv | Record<string, string | undefined>}
  * [source=process.env] Raw environment variables.
- * @returns {Readonly<{
- *   NODE_ENV: 'development' | 'test' | 'production',
- *   PORT: number,
- *   CORS_ORIGIN: string,
- *   JWT_ACCESS_SECRET: string,
- *   JWT_ACCESS_EXPIRES_IN: string,
- *   REFRESH_TOKEN_EXPIRES_DAYS: number,
- *   BCRYPT_ROUNDS: number
- * }>} Validated immutable configuration.
+ * @returns {Readonly<Record<string, unknown>>} Validated immutable
+ * configuration.
  * @throws {Error} When one or more environment variables fail validation.
  */
 export function parseEnv(source = process.env) {

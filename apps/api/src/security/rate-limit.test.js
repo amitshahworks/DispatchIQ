@@ -13,7 +13,7 @@ import express from 'express';
 import request from 'supertest';
 import { describe, expect, it } from 'vitest';
 
-import { createRateLimiter } from './rate-limit.js';
+import { createRateLimiter, createRateLimitPolicies } from './rate-limit.js';
 
 /**
  * Creates an isolated Express application containing a supplied limiter.
@@ -214,6 +214,116 @@ describe('rate limiting', () => {
           message: '',
         }),
       ).toThrow('Rate limiter message must be a non-empty string.');
+    });
+  });
+
+  describe('createRateLimitPolicies', () => {
+    function createPolicyConfig(overrides = {}) {
+      return {
+        API_RATE_LIMIT_WINDOW_MS: 60_000,
+
+        API_RATE_LIMIT_MAX_REQUESTS: 2,
+
+        LOGIN_RATE_LIMIT_WINDOW_MS: 60_000,
+
+        LOGIN_RATE_LIMIT_MAX_REQUESTS: 2,
+
+        REGISTRATION_RATE_LIMIT_WINDOW_MS: 60_000,
+
+        REGISTRATION_RATE_LIMIT_MAX_REQUESTS: 2,
+
+        REFRESH_RATE_LIMIT_WINDOW_MS: 60_000,
+
+        REFRESH_RATE_LIMIT_MAX_REQUESTS: 2,
+
+        ...overrides,
+      };
+    }
+
+    it('creates all DispatchIQ rate-limit policies', () => {
+      const policies = createRateLimitPolicies(createPolicyConfig());
+
+      expect(policies.apiRateLimiter).toEqual(expect.any(Function));
+
+      expect(policies.loginRateLimiter).toEqual(expect.any(Function));
+
+      expect(policies.registrationRateLimiter).toEqual(expect.any(Function));
+
+      expect(policies.refreshTokenRateLimiter).toEqual(expect.any(Function));
+    });
+
+    it('uses the configured global API request allowance', async () => {
+      const policies = createRateLimitPolicies(
+        createPolicyConfig({
+          API_RATE_LIMIT_MAX_REQUESTS: 1,
+        }),
+      );
+
+      const app = createTestApp(policies.apiRateLimiter);
+
+      const first = await request(app).get('/test');
+
+      const second = await request(app).get('/test');
+
+      expect(first.status).toBe(200);
+      expect(second.status).toBe(429);
+
+      expect(second.body.error.code).toBe('API_RATE_LIMIT_EXCEEDED');
+    });
+
+    it('uses the configured login failure allowance', async () => {
+      const policies = createRateLimitPolicies(
+        createPolicyConfig({
+          LOGIN_RATE_LIMIT_MAX_REQUESTS: 1,
+        }),
+      );
+
+      const app = createTestApp(policies.loginRateLimiter, 401);
+
+      const first = await request(app).get('/test');
+
+      const second = await request(app).get('/test');
+
+      expect(first.status).toBe(401);
+      expect(second.status).toBe(429);
+
+      expect(second.body.error.code).toBe('LOGIN_RATE_LIMIT_EXCEEDED');
+    });
+
+    it('uses the configured registration allowance', async () => {
+      const policies = createRateLimitPolicies(
+        createPolicyConfig({
+          REGISTRATION_RATE_LIMIT_MAX_REQUESTS: 1,
+        }),
+      );
+
+      const app = createTestApp(policies.registrationRateLimiter);
+
+      await request(app).get('/test');
+
+      const response = await request(app).get('/test');
+
+      expect(response.status).toBe(429);
+
+      expect(response.body.error.code).toBe('REGISTRATION_RATE_LIMIT_EXCEEDED');
+    });
+
+    it('uses the configured refresh-token allowance', async () => {
+      const policies = createRateLimitPolicies(
+        createPolicyConfig({
+          REFRESH_RATE_LIMIT_MAX_REQUESTS: 1,
+        }),
+      );
+
+      const app = createTestApp(policies.refreshTokenRateLimiter);
+
+      await request(app).get('/test');
+
+      const response = await request(app).get('/test');
+
+      expect(response.status).toBe(429);
+
+      expect(response.body.error.code).toBe('REFRESH_RATE_LIMIT_EXCEEDED');
     });
   });
 });
