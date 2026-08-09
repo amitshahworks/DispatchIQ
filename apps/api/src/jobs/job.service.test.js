@@ -65,6 +65,7 @@ describe('job service', () => {
         },
         idempotencyKey: undefined,
         maxAttempts: 3,
+        scheduledAt: null,
         availableAt: now,
       });
 
@@ -103,8 +104,73 @@ describe('job service', () => {
         },
         idempotencyKey: undefined,
         maxAttempts: 5,
+        scheduledAt: availableAt,
         availableAt,
       });
+    });
+
+    it('queues a job whose requested availability is exactly the current time', async () => {
+      createJobRecordMock.mockResolvedValue({
+        id: 'job-123',
+        status: 'QUEUED',
+      });
+
+      await createJob(
+        'user-123',
+        {
+          type: 'EMAIL',
+          priority: 'MEDIUM',
+
+          payload: {
+            to: 'amit@example.com',
+          },
+
+          maxAttempts: 3,
+          availableAt: now,
+        },
+        now,
+      );
+
+      expect(createJobRecordMock).toHaveBeenCalledWith(
+        expect.objectContaining({
+          status: 'QUEUED',
+          scheduledAt: null,
+          availableAt: now,
+        }),
+      );
+    });
+
+    it('queues a past-dated job without preserving it as scheduled execution', async () => {
+      const pastAvailableAt = new Date('2026-08-06T09:00:00.000Z');
+
+      createJobRecordMock.mockResolvedValue({
+        id: 'job-123',
+        status: 'QUEUED',
+      });
+
+      await createJob(
+        'user-123',
+        {
+          type: 'WEBHOOK',
+          priority: 'LOW',
+
+          payload: {
+            url: 'https://example.com/webhook',
+          },
+
+          maxAttempts: 3,
+          availableAt: pastAvailableAt,
+        },
+        now,
+      );
+
+      expect(createJobRecordMock).toHaveBeenCalledWith(
+        expect.objectContaining({
+          status: 'QUEUED',
+          scheduledAt: null,
+          availableAt: pastAvailableAt,
+        }),
+      );
     });
 
     it('returns an existing job when the idempotency key was already used', async () => {

@@ -23,17 +23,35 @@ import {
 const CANCELLABLE_JOB_STATUSES = Object.freeze(['SCHEDULED', 'QUEUED', 'RETRYING']);
 
 /**
- * Determines the initial lifecycle state for a newly submitted job.
+ * Resolves the initial scheduling state for a newly submitted job.
  *
- * Jobs whose availability time is in the future are scheduled. Jobs available
- * immediately or in the past are queued for worker pickup.
+ * `scheduledAt` preserves the original future execution time requested by
+ * the client. `availableAt` represents current worker eligibility and may be
+ * changed later by retry processing.
  *
- * @param {Date} availableAt Earliest time the job may be claimed.
+ * Immediate or past-dated submissions are queued immediately and therefore
+ * do not receive a scheduledAt value.
+ *
+ * @param {Date | undefined} requestedAvailableAt Requested availability time.
  * @param {Date} now Current application time.
- * @returns {'SCHEDULED' | 'QUEUED'} Initial job status.
+ * @returns {{
+ *   status: 'SCHEDULED' | 'QUEUED',
+ *   scheduledAt: Date | null,
+ *   availableAt: Date
+ * }} Initial scheduling state.
  */
-function determineInitialStatus(availableAt, now) {
-  return availableAt.getTime() > now.getTime() ? 'SCHEDULED' : 'QUEUED';
+function resolveInitialSchedulingState(requestedAvailableAt, now) {
+  const availableAt = requestedAvailableAt ?? now;
+
+  const isScheduled = availableAt.getTime() > now.getTime();
+
+  return {
+    status: isScheduled ? 'SCHEDULED' : 'QUEUED',
+
+    scheduledAt: isScheduled ? availableAt : null,
+
+    availableAt,
+  };
 }
 
 /**
@@ -66,8 +84,10 @@ export async function createJob(userId, input, now = new Date()) {
     }
   }
 
-  const availableAt = input.availableAt ?? now;
-  const status = determineInitialStatus(availableAt, now);
+  const { status, scheduledAt, availableAt } = resolveInitialSchedulingState(
+    input.availableAt,
+    now,
+  );
 
   return createJobRecord({
     userId,
@@ -77,6 +97,7 @@ export async function createJob(userId, input, now = new Date()) {
     payload: input.payload,
     idempotencyKey: input.idempotencyKey,
     maxAttempts: input.maxAttempts,
+    scheduledAt,
     availableAt,
   });
 }

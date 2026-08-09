@@ -90,14 +90,19 @@ describe('job validation schemas', () => {
     it('strips server-controlled fields', () => {
       const result = createJobSchema.parse({
         type: 'EMAIL',
+
         payload: {
           to: 'amit@example.com',
         },
+
         status: 'COMPLETED',
         attemptCount: 99,
         lockedByWorkerId: 'worker-123',
+
+        scheduledAt: '2026-08-10T09:00:00.000Z',
       });
 
+      expect(result).not.toHaveProperty('scheduledAt');
       expect(result).not.toHaveProperty('status');
       expect(result).not.toHaveProperty('attemptCount');
       expect(result).not.toHaveProperty('lockedByWorkerId');

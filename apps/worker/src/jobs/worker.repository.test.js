@@ -2,6 +2,10 @@
  * @file worker.repository.test.js
  * @description Unit tests for transaction-safe DispatchIQ worker database
  * operations.
+ *
+ * These tests verify concurrency-safe job claiming, time-aware scheduling,
+ * attempt-budget enforcement, immutable scheduling intent, completion,
+ * retries, and dead-letter transitions without requiring PostgreSQL.
  */
 
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -18,15 +22,18 @@ const logCreateMock = vi.fn();
 
 const transactionClient = {
   $queryRaw: queryRawMock,
+
   job: {
     update: jobUpdateMock,
     updateMany: jobUpdateManyMock,
     findUnique: jobFindUniqueMock,
   },
+
   jobAttempt: {
     create: attemptCreateMock,
     updateMany: attemptUpdateManyMock,
   },
+
   jobLog: {
     create: logCreateMock,
   },
@@ -84,6 +91,35 @@ describe('worker repository', () => {
       expect(logCreateMock).not.toHaveBeenCalled();
     });
 
+    it('uses time-aware eligibility when selecting scheduled jobs', async () => {
+      const claimedAt = new Date('2026-08-06T10:00:00.000Z');
+
+      queryRawMock.mockResolvedValue([]);
+
+      await claimNextJob({
+        workerId: 'worker-123',
+        claimedAt,
+      });
+
+      expect(queryRawMock).toHaveBeenCalledOnce();
+
+      const [queryFragments, queryClaimedAt] = queryRawMock.mock.calls[0];
+
+      const queryText = queryFragments.join(' ');
+
+      expect(queryText).toContain(`"status" IN ('SCHEDULED', 'QUEUED', 'RETRYING')`);
+
+      expect(queryText).toContain('"available_at" <=');
+
+      expect(queryText).toContain('"locked_by_worker_id" IS NULL');
+
+      expect(queryClaimedAt).toBe(claimedAt);
+
+      expect(jobUpdateMock).not.toHaveBeenCalled();
+      expect(attemptCreateMock).not.toHaveBeenCalled();
+      expect(logCreateMock).not.toHaveBeenCalled();
+    });
+
     it('claims a job and creates an execution attempt atomically', async () => {
       const claimedAt = new Date('2026-08-06T10:00:00.000Z');
 
@@ -109,6 +145,7 @@ describe('worker repository', () => {
 
       jobUpdateMock.mockResolvedValue(job);
       attemptCreateMock.mockResolvedValue(attempt);
+
       logCreateMock.mockResolvedValue({
         id: 'log-123',
       });
@@ -122,10 +159,12 @@ describe('worker repository', () => {
         where: {
           id: 'job-123',
         },
+
         data: {
           status: 'PROCESSING',
           lockedAt: claimedAt,
           lockedByWorkerId: 'worker-123',
+
           attemptCount: {
             increment: 1,
           },
@@ -154,6 +193,69 @@ describe('worker repository', () => {
         job,
         attempt,
       });
+    });
+
+    it('claims a due scheduled job without modifying its original scheduledAt value', async () => {
+      const scheduledAt = new Date('2026-08-06T09:55:00.000Z');
+
+      const claimedAt = new Date('2026-08-06T10:00:00.000Z');
+
+      queryRawMock.mockResolvedValue([
+        {
+          id: 'scheduled-job-123',
+        },
+      ]);
+
+      const job = {
+        id: 'scheduled-job-123',
+        status: 'PROCESSING',
+        scheduledAt,
+        availableAt: scheduledAt,
+        attemptCount: 1,
+        maxAttempts: 3,
+        lockedByWorkerId: 'worker-123',
+      };
+
+      const attempt = {
+        id: 'attempt-scheduled-123',
+        jobId: job.id,
+        attemptNumber: 1,
+        status: 'PROCESSING',
+      };
+
+      jobUpdateMock.mockResolvedValue(job);
+      attemptCreateMock.mockResolvedValue(attempt);
+
+      logCreateMock.mockResolvedValue({
+        id: 'log-scheduled-123',
+      });
+
+      const result = await claimNextJob({
+        workerId: 'worker-123',
+        claimedAt,
+      });
+
+      expect(jobUpdateMock).toHaveBeenCalledWith({
+        where: {
+          id: 'scheduled-job-123',
+        },
+
+        data: {
+          status: 'PROCESSING',
+          lockedAt: claimedAt,
+          lockedByWorkerId: 'worker-123',
+
+          attemptCount: {
+            increment: 1,
+          },
+        },
+      });
+
+      const persistedUpdate = jobUpdateMock.mock.calls[0][0].data;
+
+      expect(persistedUpdate).not.toHaveProperty('scheduledAt');
+
+      expect(result.job.scheduledAt).toBe(scheduledAt);
     });
   });
 
@@ -188,6 +290,7 @@ describe('worker repository', () => {
           status: 'PROCESSING',
           lockedByWorkerId: 'worker-123',
         },
+
         data: {
           status: 'COMPLETED',
           completedAt,
@@ -204,6 +307,7 @@ describe('worker repository', () => {
           workerInstanceId: 'worker-123',
           status: 'PROCESSING',
         },
+
         data: {
           status: 'COMPLETED',
           finishedAt: completedAt,
@@ -299,6 +403,7 @@ describe('worker repository', () => {
           status: 'PROCESSING',
           lockedByWorkerId: 'worker-123',
         },
+
         data: {
           status: 'RETRYING',
           availableAt: retryAt,
@@ -308,6 +413,10 @@ describe('worker repository', () => {
         },
       });
 
+      const retryUpdate = jobUpdateManyMock.mock.calls[0][0].data;
+
+      expect(retryUpdate).not.toHaveProperty('scheduledAt');
+
       expect(attemptUpdateManyMock).toHaveBeenCalledWith({
         where: {
           id: 'attempt-123',
@@ -315,6 +424,7 @@ describe('worker repository', () => {
           workerInstanceId: 'worker-123',
           status: 'PROCESSING',
         },
+
         data: {
           status: 'FAILED',
           finishedAt: failedAt,
@@ -389,6 +499,7 @@ describe('worker repository', () => {
           status: 'PROCESSING',
           lockedByWorkerId: 'worker-123',
         },
+
         data: {
           status: 'DEAD_LETTER',
           lastError: 'Maximum attempts exhausted.',
@@ -404,6 +515,7 @@ describe('worker repository', () => {
           workerInstanceId: 'worker-123',
           status: 'PROCESSING',
         },
+
         data: {
           status: 'FAILED',
           finishedAt: failedAt,

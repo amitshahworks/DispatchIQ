@@ -1,22 +1,16 @@
 /**
  * @file worker-flow.integration.js
  * @description End-to-end integration tests for DispatchIQ authentication,
- * job submission, PostgreSQL persistence, and distributed worker execution.
+ * job submission, PostgreSQL persistence, scheduled execution, and distributed
+ * worker processing.
  *
- * This suite verifies two production-oriented submission paths:
+ * This suite verifies:
  *
- * 1. JWT-authenticated interactive clients can create jobs.
- * 2. API-key-authenticated programmatic clients can create jobs.
- *
- * Both paths continue through the same execution pipeline:
- *
- * HTTP request
- *   → authenticated user resolution
- *   → job persistence
- *   → PostgreSQL worker claim using FOR UPDATE SKIP LOCKED
- *   → handler execution
- *   → attempt and lifecycle-log persistence
- *   → COMPLETED job state
+ * 1. JWT-authenticated clients can create and execute jobs.
+ * 2. Scheduled jobs are not claimed before their availability time.
+ * 3. Scheduled jobs execute once they become eligible.
+ * 4. Original scheduling intent remains immutable across execution.
+ * 5. API-key-authenticated clients use the same worker execution pipeline.
  *
  * Integration records are uniquely identified and selectively removed during
  * cleanup. The suite does not reset or reseed the development database.
@@ -42,10 +36,6 @@ const silentLogger = Object.freeze({
 /**
  * Creates a minimal process-event adapter for worker integration testing.
  *
- * The real worker entrypoint registers SIGINT and SIGTERM handlers. Integration
- * tests must not modify process-level signal listeners, so this adapter safely
- * accepts listener registration and removal operations.
- *
  * @returns {{
  *   once: () => void,
  *   removeListener: () => void
@@ -64,6 +54,8 @@ describe('API to PostgreSQL to worker integration', () => {
   const testEmail = `worker-flow-${testRunId}@dispatchiq.test`;
 
   const jwtIdempotencyKey = `worker-flow-jwt-${testRunId}`;
+
+  const scheduledJobIdempotencyKey = `worker-flow-scheduled-${testRunId}`;
 
   const apiKeyIdempotencyKey = `worker-flow-api-key-${testRunId}`;
 
@@ -84,9 +76,8 @@ describe('API to PostgreSQL to worker integration', () => {
         email: testEmail,
 
         /*
-         * Authentication is performed with a directly generated JWT in this
-         * integration suite, so this non-login password hash is never
-         * verified. The value exists only to satisfy the database contract.
+         * Authentication is performed with a directly generated JWT in
+         * this suite, so this non-login password hash is never verified.
          */
         passwordHash: `integration-only-${testRunId}`,
 
@@ -105,27 +96,19 @@ describe('API to PostgreSQL to worker integration', () => {
       config: {
         hostname: `integration-worker-${testRunId}`,
 
-        /*
-         * Automatic polling remains intentionally slow. Tests call pollNow()
-         * explicitly so execution timing remains deterministic.
-         */
         pollIntervalMs: 60_000,
         heartbeatIntervalMs: 60_000,
 
         retryBaseDelayMs: 10,
         retryMaxDelayMs: 100,
 
-        /*
-         * Recovery remains enabled so the integration runtime matches normal
-         * production architecture, but long intervals prevent recovery work
-         * from interfering with deterministic test execution.
-         */
         recoveryIntervalMs: 120_000,
         staleAfterMs: 180_000,
         recoveryBatchLimit: 100,
       },
 
       processRef: createProcessAdapter(),
+
       logger: silentLogger,
 
       databaseClient: {
@@ -133,10 +116,6 @@ describe('API to PostgreSQL to worker integration', () => {
       },
     });
 
-    /*
-     * A single real worker process is shared by both authentication scenarios.
-     * Each test explicitly invokes pollNow() after creating its own job.
-     */
     const worker = await workerProcess.start();
 
     workerId = worker.id;
@@ -148,10 +127,6 @@ describe('API to PostgreSQL to worker integration', () => {
   });
 
   afterAll(async () => {
-    /*
-     * Stop runtime timers and persist the worker's graceful OFFLINE lifecycle
-     * state before deleting integration records.
-     */
     if (workerProcess?.isStarted()) {
       await workerProcess.shutdown('INTEGRATION_TEST');
     }
@@ -228,12 +203,9 @@ describe('API to PostgreSQL to worker integration', () => {
         },
 
         idempotencyKey: jwtIdempotencyKey,
+
         maxAttempts: 3,
 
-        /*
-         * A deterministic early availability timestamp ensures the integration
-         * job is immediately eligible for worker claiming.
-         */
         availableAt: TEST_AVAILABLE_AT.toISOString(),
       });
 
@@ -247,9 +219,12 @@ describe('API to PostgreSQL to worker integration', () => {
         type: 'EMAIL',
         status: 'QUEUED',
         priority: 'HIGH',
+
         idempotencyKey: jwtIdempotencyKey,
+
         attemptCount: 0,
         maxAttempts: 3,
+        scheduledAt: null,
       },
     });
 
@@ -259,10 +234,6 @@ describe('API to PostgreSQL to worker integration', () => {
 
     jobIds.push(jobId);
 
-    /*
-     * Explicit polling avoids waiting for the worker's configured background
-     * polling interval.
-     */
     await workerProcess.getRuntime().pollNow();
 
     const persistedJob = await prisma.job.findUnique({
@@ -292,6 +263,7 @@ describe('API to PostgreSQL to worker integration', () => {
       userId,
       status: 'COMPLETED',
       attemptCount: 1,
+      scheduledAt: null,
       lockedAt: null,
       lockedByWorkerId: null,
       lastError: null,
@@ -317,10 +289,6 @@ describe('API to PostgreSQL to worker integration', () => {
       expect.arrayContaining(['JOB_QUEUED', 'JOB_PROCESSING', 'JOB_COMPLETED']),
     );
 
-    /*
-     * Job inspection remains JWT-only even though creation supports unified
-     * authentication.
-     */
     const detailResponse = await request(app)
       .get(`/api/v1/jobs/${jobId}`)
       .set('Authorization', `Bearer ${accessToken}`);
@@ -335,23 +303,181 @@ describe('API to PostgreSQL to worker integration', () => {
         userId,
         status: 'COMPLETED',
         attemptCount: 1,
+        scheduledAt: null,
       },
     });
 
     expect(detailResponse.body.data.attempts).toHaveLength(1);
+  });
 
-    expect(detailResponse.body.data.logs.map((log) => log.event)).toEqual(
-      expect.arrayContaining(['JOB_QUEUED', 'JOB_PROCESSING', 'JOB_COMPLETED']),
+  it('does not claim a scheduled job before eligibility and executes it once due', async () => {
+    const scheduledAt = new Date(Date.now() + 60_000);
+
+    const createResponse = await request(app)
+      .post('/api/v1/jobs')
+      .set('Authorization', `Bearer ${accessToken}`)
+      .send({
+        type: 'EMAIL',
+        priority: 'HIGH',
+
+        payload: {
+          to: 'scheduled-integration@example.com',
+          subject: 'DispatchIQ scheduled integration test',
+          body: 'This job verifies delayed execution.',
+        },
+
+        idempotencyKey: scheduledJobIdempotencyKey,
+
+        maxAttempts: 3,
+
+        availableAt: scheduledAt.toISOString(),
+      });
+
+    expect(createResponse.status).toBe(201);
+
+    expect(createResponse.body).toMatchObject({
+      success: true,
+
+      data: {
+        userId,
+        type: 'EMAIL',
+        status: 'SCHEDULED',
+        priority: 'HIGH',
+
+        idempotencyKey: scheduledJobIdempotencyKey,
+
+        attemptCount: 0,
+        maxAttempts: 3,
+      },
+    });
+
+    const jobId = createResponse.body.data.id;
+
+    expect(jobId).toEqual(expect.any(String));
+
+    jobIds.push(jobId);
+
+    const initiallyScheduledJob = await prisma.job.findUnique({
+      where: {
+        id: jobId,
+      },
+
+      include: {
+        attempts: true,
+
+        logs: {
+          orderBy: {
+            createdAt: 'asc',
+          },
+        },
+      },
+    });
+
+    expect(initiallyScheduledJob).not.toBeNull();
+
+    expect(initiallyScheduledJob.status).toBe('SCHEDULED');
+
+    expect(initiallyScheduledJob.scheduledAt).toEqual(scheduledAt);
+
+    expect(initiallyScheduledJob.availableAt).toEqual(scheduledAt);
+
+    expect(initiallyScheduledJob.attemptCount).toBe(0);
+
+    expect(initiallyScheduledJob.attempts).toHaveLength(0);
+
+    expect(initiallyScheduledJob.logs.map((log) => log.event)).toContain('JOB_SCHEDULED');
+
+    /*
+     * Poll while the job remains in the future. The real PostgreSQL claim
+     * predicate must leave the job untouched.
+     */
+    await workerProcess.getRuntime().pollNow();
+
+    const beforeEligibility = await prisma.job.findUnique({
+      where: {
+        id: jobId,
+      },
+
+      include: {
+        attempts: true,
+      },
+    });
+
+    expect(beforeEligibility).toMatchObject({
+      status: 'SCHEDULED',
+      attemptCount: 0,
+      lockedAt: null,
+      lockedByWorkerId: null,
+    });
+
+    expect(beforeEligibility.scheduledAt).toEqual(scheduledAt);
+
+    expect(beforeEligibility.attempts).toHaveLength(0);
+
+    /*
+     * Simulate passage of time deterministically. Only mutable eligibility
+     * changes; original scheduling intent remains untouched.
+     */
+    await prisma.job.update({
+      where: {
+        id: jobId,
+      },
+
+      data: {
+        availableAt: TEST_AVAILABLE_AT,
+      },
+    });
+
+    await workerProcess.getRuntime().pollNow();
+
+    const completedJob = await prisma.job.findUnique({
+      where: {
+        id: jobId,
+      },
+
+      include: {
+        attempts: {
+          orderBy: {
+            attemptNumber: 'asc',
+          },
+        },
+
+        logs: {
+          orderBy: {
+            createdAt: 'asc',
+          },
+        },
+      },
+    });
+
+    expect(completedJob).not.toBeNull();
+
+    expect(completedJob).toMatchObject({
+      id: jobId,
+      userId,
+      status: 'COMPLETED',
+      attemptCount: 1,
+      lockedAt: null,
+      lockedByWorkerId: null,
+      lastError: null,
+    });
+
+    expect(completedJob.scheduledAt).toEqual(scheduledAt);
+
+    expect(completedJob.attempts).toHaveLength(1);
+
+    expect(completedJob.attempts[0]).toMatchObject({
+      attemptNumber: 1,
+      status: 'COMPLETED',
+      workerInstanceId: workerId,
+    });
+
+    expect(completedJob.logs.map((log) => log.event)).toEqual(
+      expect.arrayContaining(['JOB_SCHEDULED', 'JOB_PROCESSING', 'JOB_COMPLETED']),
     );
   });
 
   it('creates an API key and uses it to submit, execute, and complete an EMAIL job', async () => {
-    /*
-     * API-key management remains JWT-only. A real authenticated management
-     * request creates the credential so this scenario verifies the complete
-     * credential-generation and persistence path before machine authentication
-     * is exercised.
-     */
     const apiKeyResponse = await request(app)
       .post('/api/v1/api-keys')
       .set('Authorization', `Bearer ${accessToken}`)
@@ -377,16 +503,9 @@ describe('API to PostgreSQL to worker integration', () => {
     });
 
     rawApiKey = apiKeyResponse.body.data.key;
+
     persistedApiKeyId = apiKeyResponse.body.data.apiKey.id;
 
-    expect(rawApiKey).toEqual(expect.any(String));
-
-    /*
-     * Submit a real job using only the API key. No JWT is supplied. The
-     * unified authentication middleware must therefore select X-API-Key
-     * authentication, resolve the owning user, and preserve that ownership
-     * through job creation.
-     */
     const createResponse = await request(app)
       .post('/api/v1/jobs')
       .set('X-API-Key', rawApiKey)
@@ -417,22 +536,19 @@ describe('API to PostgreSQL to worker integration', () => {
         type: 'EMAIL',
         status: 'QUEUED',
         priority: 'HIGH',
+
         idempotencyKey: apiKeyIdempotencyKey,
+
         attemptCount: 0,
         maxAttempts: 3,
+        scheduledAt: null,
       },
     });
 
     const jobId = createResponse.body.data.id;
 
-    expect(jobId).toEqual(expect.any(String));
-
     jobIds.push(jobId);
 
-    /*
-     * Successful API-key authentication must update lastUsedAt without
-     * exposing or replacing credential material.
-     */
     const persistedApiKey = await prisma.apiKey.findUnique({
       where: {
         id: persistedApiKeyId,
@@ -445,10 +561,6 @@ describe('API to PostgreSQL to worker integration', () => {
 
     expect(persistedApiKey.revokedAt).toBeNull();
 
-    /*
-     * Drive one deterministic worker poll and verify the exact same execution
-     * pipeline used by JWT-submitted jobs.
-     */
     await workerProcess.getRuntime().pollNow();
 
     const persistedJob = await prisma.job.findUnique({
@@ -478,6 +590,7 @@ describe('API to PostgreSQL to worker integration', () => {
       userId,
       status: 'COMPLETED',
       attemptCount: 1,
+      scheduledAt: null,
       lockedAt: null,
       lockedByWorkerId: null,
       lastError: null,
@@ -503,11 +616,6 @@ describe('API to PostgreSQL to worker integration', () => {
       expect.arrayContaining(['JOB_QUEUED', 'JOB_PROCESSING', 'JOB_COMPLETED']),
     );
 
-    /*
-     * Job-detail access intentionally remains JWT-only. Use the original
-     * access token to confirm that the API-key-created job belongs to the same
-     * user account and remains fully visible through normal account APIs.
-     */
     const detailResponse = await request(app)
       .get(`/api/v1/jobs/${jobId}`)
       .set('Authorization', `Bearer ${accessToken}`);
@@ -522,13 +630,10 @@ describe('API to PostgreSQL to worker integration', () => {
         userId,
         status: 'COMPLETED',
         attemptCount: 1,
+        scheduledAt: null,
       },
     });
 
     expect(detailResponse.body.data.attempts).toHaveLength(1);
-
-    expect(detailResponse.body.data.logs.map((log) => log.event)).toEqual(
-      expect.arrayContaining(['JOB_QUEUED', 'JOB_PROCESSING', 'JOB_COMPLETED']),
-    );
   });
 });

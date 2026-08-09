@@ -27,6 +27,7 @@ import { prisma } from '@dispatchiq/database';
  *   payload: Record<string, unknown>,
  *   idempotencyKey?: string,
  *   maxAttempts: number,
+ *   scheduledAt: Date | null,
  *   availableAt: Date
  * }} data Persisted job values.
  * @returns {Promise<object>} Created job with its initial lifecycle log.
@@ -39,9 +40,18 @@ export function createJob({
   payload,
   idempotencyKey,
   maxAttempts,
+  scheduledAt,
   availableAt,
 }) {
   const isScheduled = status === 'SCHEDULED';
+
+  if (isScheduled && !(scheduledAt instanceof Date)) {
+    throw new Error('Scheduled job creation requires scheduledAt.');
+  }
+
+  if (!isScheduled && scheduledAt !== null) {
+    throw new Error('Immediate job creation cannot persist scheduledAt.');
+  }
 
   return prisma.job.create({
     data: {
@@ -52,6 +62,7 @@ export function createJob({
       payload,
       idempotencyKey,
       maxAttempts,
+      scheduledAt,
       availableAt,
       logs: {
         create: [
@@ -61,10 +72,16 @@ export function createJob({
             message: isScheduled
               ? 'Job scheduled for future execution.'
               : 'Job queued for worker execution.',
-            metadata: {
-              status,
-              availableAt: availableAt.toISOString(),
-            },
+            metadata: isScheduled
+              ? {
+                  status,
+                  scheduledAt: scheduledAt.toISOString(),
+                  availableAt: availableAt.toISOString(),
+                }
+              : {
+                  status,
+                  availableAt: availableAt.toISOString(),
+                },
           },
         ],
       },

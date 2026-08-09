@@ -185,8 +185,18 @@ model Job {
   maxAttempts  Int @default(3) @map("max_attempts")
   attemptCount Int @default(0) @map("attempt_count")
 
-  /// Earliest time this job may be claimed. Used both for initial scheduling
-  /// and for retry backoff (pushed forward after each failure).
+  /// Original future execution time requested when the job was submitted.
+  ///
+  /// This value is immutable scheduling intent. Immediate jobs keep this
+  /// field null. Retry processing must never modify it because `availableAt`
+  /// is separately reused for retry eligibility.
+  scheduledAt DateTime? @map("scheduled_at")
+
+  /// Earliest time this job may currently be claimed.
+  ///
+  /// For an initially scheduled job this begins equal to `scheduledAt`.
+  /// Retry processing may move this timestamp forward without changing the
+  /// job's original scheduling intent.
   availableAt DateTime @default(now()) @map("available_at")
 
   lockedAt         DateTime? @map("locked_at")

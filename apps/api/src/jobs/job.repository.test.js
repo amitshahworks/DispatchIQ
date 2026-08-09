@@ -46,6 +46,7 @@ describe('job repository', () => {
   describe('createJob', () => {
     it('creates a job using service-prepared values', async () => {
       const availableAt = new Date('2026-08-10T09:00:00.000Z');
+      const scheduledAt = availableAt;
 
       const data = {
         userId: 'user-123',
@@ -58,6 +59,7 @@ describe('job repository', () => {
         },
         idempotencyKey: 'email-job-001',
         maxAttempts: 5,
+        scheduledAt,
         availableAt,
       };
 
@@ -72,6 +74,7 @@ describe('job repository', () => {
             message: 'Job scheduled for future execution.',
             metadata: {
               status: 'SCHEDULED',
+              scheduledAt: scheduledAt.toISOString(),
               availableAt: availableAt.toISOString(),
             },
           },
@@ -93,6 +96,7 @@ describe('job repository', () => {
                 message: 'Job scheduled for future execution.',
                 metadata: {
                   status: 'SCHEDULED',
+                  scheduledAt: scheduledAt.toISOString(),
                   availableAt: availableAt.toISOString(),
                 },
               },
@@ -105,6 +109,48 @@ describe('job repository', () => {
       });
 
       expect(result).toEqual(createdJob);
+    });
+
+    it('rejects a scheduled job without original scheduling metadata', () => {
+      const availableAt = new Date('2026-08-10T09:00:00.000Z');
+
+      expect(() =>
+        createJob({
+          userId: 'user-123',
+          type: 'EMAIL',
+          status: 'SCHEDULED',
+          priority: 'MEDIUM',
+          payload: {
+            to: 'amit@example.com',
+          },
+          maxAttempts: 3,
+          scheduledAt: null,
+          availableAt,
+        }),
+      ).toThrow('Scheduled job creation requires scheduledAt.');
+
+      expect(jobCreateMock).not.toHaveBeenCalled();
+    });
+
+    it('rejects scheduledAt metadata for an immediately queued job', () => {
+      const timestamp = new Date('2026-08-06T09:00:00.000Z');
+
+      expect(() =>
+        createJob({
+          userId: 'user-123',
+          type: 'EMAIL',
+          status: 'QUEUED',
+          priority: 'MEDIUM',
+          payload: {
+            to: 'amit@example.com',
+          },
+          maxAttempts: 3,
+          scheduledAt: timestamp,
+          availableAt: timestamp,
+        }),
+      ).toThrow('Immediate job creation cannot persist scheduledAt.');
+
+      expect(jobCreateMock).not.toHaveBeenCalled();
     });
 
     it('creates a job without an idempotency key', async () => {
@@ -123,6 +169,7 @@ describe('job repository', () => {
           url: 'https://example.com/webhook',
         },
         maxAttempts: 3,
+        scheduledAt: null,
         availableAt,
       });
 
@@ -137,6 +184,7 @@ describe('job repository', () => {
           },
           idempotencyKey: undefined,
           maxAttempts: 3,
+          scheduledAt: null,
           availableAt,
           logs: {
             create: [
