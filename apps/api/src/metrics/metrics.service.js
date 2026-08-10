@@ -27,6 +27,7 @@ import {
   findOldestClaimableJob,
   getAttemptMetrics,
   getAverageAttemptsPerJob,
+  getQueueLatencyMetrics,
 } from './metrics.repository.js';
 
 const DEFAULT_STALE_AFTER_MS = 30_000;
@@ -223,6 +224,7 @@ export async function getPlatformMetrics({
     attemptMetrics,
     attemptsByStatusGroups,
     averageAttempts,
+    queueLatencyMetrics,
 
     jobsCreatedLastHour,
     jobsCompletedLastHour,
@@ -250,6 +252,7 @@ export async function getPlatformMetrics({
     getAttemptMetrics(),
     countAttemptsByStatus(),
     getAverageAttemptsPerJob(),
+    getQueueLatencyMetrics(),
 
     countJobsCreatedSince({
       since: oneHourAgo,
@@ -345,6 +348,10 @@ export async function getPlatformMetrics({
       averageDurationMs: roundMetric(attemptMetrics._avg.durationMs),
 
       averageAttemptsPerJob: roundMetric(averageAttempts._avg.attemptCount),
+
+      averageQueueLatencyMs: roundMetric(queueLatencyMetrics.averageQueueLatencyMs),
+
+      maximumQueueLatencyMs: roundMetric(queueLatencyMetrics.maximumQueueLatencyMs),
     },
 
     throughput: {

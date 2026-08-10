@@ -131,6 +131,50 @@ export function getAttemptMetrics() {
 }
 
 /**
+ * Returns historical queue-latency statistics across execution attempts.
+ *
+ * Queue latency measures how long an execution attempt waited after becoming
+ * eligible before a worker successfully claimed it:
+ *
+ *   startedAt - availableAt
+ *
+ * JobAttempt.availableAt is an immutable snapshot captured during claiming,
+ * which makes it suitable for historical latency analysis. Job.availableAt is
+ * intentionally not used because retry scheduling may move that timestamp
+ * forward after earlier attempts have already completed.
+ *
+ * PostgreSQL calculates the timestamp difference directly so the database can
+ * aggregate latency without loading every execution attempt into application
+ * memory.
+ *
+ * @returns {Promise<{
+ *   averageQueueLatencyMs: number | null,
+ *   maximumQueueLatencyMs: number | null
+ * }>} Historical queue-latency aggregates in milliseconds.
+ */
+export async function getQueueLatencyMetrics() {
+  const [metrics] = await prisma.$queryRaw`
+    SELECT
+      AVG(
+        EXTRACT(
+          EPOCH FROM ("started_at" - "available_at")
+        ) * 1000
+      )::double precision AS "averageQueueLatencyMs",
+      MAX(
+        EXTRACT(
+          EPOCH FROM ("started_at" - "available_at")
+        ) * 1000
+      )::double precision AS "maximumQueueLatencyMs"
+    FROM "job_attempts"
+  `;
+
+  return {
+    averageQueueLatencyMs: metrics?.averageQueueLatencyMs ?? null,
+    maximumQueueLatencyMs: metrics?.maximumQueueLatencyMs ?? null,
+  };
+}
+
+/**
  * Returns the average number of execution attempts recorded per job.
  *
  * Job.attemptCount is incremented transactionally during each successful job

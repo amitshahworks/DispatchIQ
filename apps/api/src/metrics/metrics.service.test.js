@@ -22,6 +22,7 @@ const countStaleWorkersMock = vi.fn();
 const getAttemptMetricsMock = vi.fn();
 const countAttemptsByStatusMock = vi.fn();
 const getAverageAttemptsPerJobMock = vi.fn();
+const getQueueLatencyMetricsMock = vi.fn();
 
 const countJobsCreatedSinceMock = vi.fn();
 const countJobsCompletedSinceMock = vi.fn();
@@ -40,7 +41,7 @@ vi.mock('./metrics.repository.js', () => ({
   getAttemptMetrics: getAttemptMetricsMock,
   countAttemptsByStatus: countAttemptsByStatusMock,
   getAverageAttemptsPerJob: getAverageAttemptsPerJobMock,
-
+  getQueueLatencyMetrics: getQueueLatencyMetricsMock,
   countJobsCreatedSince: countJobsCreatedSinceMock,
   countJobsCompletedSince: countJobsCompletedSinceMock,
   countAttemptsCreatedSince: countAttemptsCreatedSinceMock,
@@ -83,6 +84,11 @@ function mockEmptyMetrics() {
     _avg: {
       attemptCount: null,
     },
+  });
+
+  getQueueLatencyMetricsMock.mockResolvedValue({
+    averageQueueLatencyMs: null,
+    maximumQueueLatencyMs: null,
   });
 
   countJobsCreatedSinceMock.mockResolvedValue(0);
@@ -144,6 +150,8 @@ describe('metrics service', () => {
           timeoutRate: 0,
           averageDurationMs: 0,
           averageAttemptsPerJob: 0,
+          averageQueueLatencyMs: 0,
+          maximumQueueLatencyMs: 0,
         },
 
         throughput: {
@@ -439,6 +447,11 @@ describe('metrics service', () => {
         },
       });
 
+      getQueueLatencyMetricsMock.mockResolvedValue({
+        averageQueueLatencyMs: 1875.456,
+        maximumQueueLatencyMs: 9500.789,
+      });
+
       const result = await getPlatformMetrics({
         now: NOW,
       });
@@ -454,7 +467,23 @@ describe('metrics service', () => {
         timeoutRate: 5,
         averageDurationMs: 245.68,
         averageAttemptsPerJob: 1.38,
+        averageQueueLatencyMs: 1875.46,
+        maximumQueueLatencyMs: 9500.79,
       });
+    });
+
+    it('normalizes and rounds historical queue-latency metrics', async () => {
+      getQueueLatencyMetricsMock.mockResolvedValue({
+        averageQueueLatencyMs: 1234.567,
+        maximumQueueLatencyMs: 9876.543,
+      });
+
+      const result = await getPlatformMetrics({
+        now: NOW,
+      });
+
+      expect(result.execution.averageQueueLatencyMs).toBe(1234.57);
+      expect(result.execution.maximumQueueLatencyMs).toBe(9876.54);
     });
 
     it('excludes processing attempts from reliability-rate denominators', async () => {
@@ -547,12 +576,19 @@ describe('metrics service', () => {
         },
       });
 
+      getQueueLatencyMetricsMock.mockResolvedValue({
+        averageQueueLatencyMs: null,
+        maximumQueueLatencyMs: null,
+      });
+
       const result = await getPlatformMetrics({
         now: NOW,
       });
 
       expect(result.execution.averageDurationMs).toBe(0);
       expect(result.execution.averageAttemptsPerJob).toBe(0);
+      expect(result.execution.averageQueueLatencyMs).toBe(0);
+      expect(result.execution.maximumQueueLatencyMs).toBe(0);
     });
   });
 
@@ -635,6 +671,7 @@ describe('metrics service', () => {
       expect(getAttemptMetricsMock).toHaveBeenCalledOnce();
       expect(countAttemptsByStatusMock).toHaveBeenCalledOnce();
       expect(getAverageAttemptsPerJobMock).toHaveBeenCalledOnce();
+      expect(getQueueLatencyMetricsMock).toHaveBeenCalledOnce();
 
       expect(countJobsCreatedSinceMock).toHaveBeenCalledTimes(2);
       expect(countJobsCompletedSinceMock).toHaveBeenCalledTimes(2);

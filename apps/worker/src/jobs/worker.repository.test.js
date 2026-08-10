@@ -177,6 +177,7 @@ describe('worker repository', () => {
           attemptNumber: 2,
           status: 'PROCESSING',
           workerInstanceId: 'worker-123',
+          availableAt: job.availableAt,
           startedAt: claimedAt,
         },
       });
@@ -256,6 +257,59 @@ describe('worker repository', () => {
       expect(persistedUpdate).not.toHaveProperty('scheduledAt');
 
       expect(result.job.scheduledAt).toBe(scheduledAt);
+    });
+
+    it('persists the retry eligibility timestamp on the next execution attempt', async () => {
+      const retryAvailableAt = new Date('2026-08-06T10:05:00.000Z');
+
+      const claimedAt = new Date('2026-08-06T10:05:03.000Z');
+
+      queryRawMock.mockResolvedValue([
+        {
+          id: 'retry-job-123',
+        },
+      ]);
+
+      const job = {
+        id: 'retry-job-123',
+        status: 'PROCESSING',
+        availableAt: retryAvailableAt,
+        scheduledAt: new Date('2026-08-06T09:00:00.000Z'),
+        attemptCount: 2,
+        maxAttempts: 3,
+        lockedByWorkerId: 'worker-123',
+      };
+
+      const attempt = {
+        id: 'attempt-retry-2',
+        jobId: job.id,
+        attemptNumber: 2,
+        status: 'PROCESSING',
+        availableAt: retryAvailableAt,
+      };
+
+      jobUpdateMock.mockResolvedValue(job);
+      attemptCreateMock.mockResolvedValue(attempt);
+
+      logCreateMock.mockResolvedValue({
+        id: 'log-retry-claim',
+      });
+
+      await claimNextJob({
+        workerId: 'worker-123',
+        claimedAt,
+      });
+
+      expect(attemptCreateMock).toHaveBeenCalledWith({
+        data: {
+          jobId: job.id,
+          attemptNumber: 2,
+          status: 'PROCESSING',
+          workerInstanceId: 'worker-123',
+          availableAt: retryAvailableAt,
+          startedAt: claimedAt,
+        },
+      });
     });
   });
 

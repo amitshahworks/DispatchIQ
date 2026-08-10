@@ -92,6 +92,15 @@ export function claimNextJob({ workerId, claimedAt = new Date() }) {
         attemptNumber: job.attemptCount,
         status: 'PROCESSING',
         workerInstanceId: workerId,
+
+        /*
+         * Persist the exact eligibility timestamp that applied when this attempt
+         * was claimed. Job.availableAt may later move forward for retry backoff,
+         * so storing it on the attempt preserves historically correct queue-latency
+         * measurement.
+         */
+        availableAt: job.availableAt,
+
         startedAt: claimedAt,
       },
     });

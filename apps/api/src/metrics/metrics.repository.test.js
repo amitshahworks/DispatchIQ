@@ -21,8 +21,12 @@ const attemptAggregateMock = vi.fn();
 const attemptCountMock = vi.fn();
 const attemptGroupByMock = vi.fn();
 
+const queryRawMock = vi.fn();
+
 vi.mock('@dispatchiq/database', () => ({
   prisma: {
+    $queryRaw: queryRawMock,
+
     job: {
       groupBy: jobGroupByMock,
       count: jobCountMock,
@@ -43,18 +47,19 @@ vi.mock('@dispatchiq/database', () => ({
 
 const {
   countAllJobs,
-  countAllWorkers,
-  countAttemptsByStatus,
-  countAttemptsCreatedSince,
-  countClaimableJobs,
   countJobsByStatus,
-  countJobsCompletedSince,
-  countJobsCreatedSince,
+  countAllWorkers,
   countStaleWorkers,
   countWorkersByStatus,
-  findOldestClaimableJob,
   getAttemptMetrics,
+  getQueueLatencyMetrics,
   getAverageAttemptsPerJob,
+  countJobsCreatedSince,
+  countJobsCompletedSince,
+  countAttemptsCreatedSince,
+  countAttemptsByStatus,
+  findOldestClaimableJob,
+  countClaimableJobs,
 } = await import('./metrics.repository.js');
 
 describe('metrics repository', () => {
@@ -217,6 +222,49 @@ describe('metrics repository', () => {
         _avg: {
           durationMs: null,
         },
+      });
+    });
+  });
+
+  describe('getQueueLatencyMetrics', () => {
+    it('returns average and maximum historical queue latency', async () => {
+      queryRawMock.mockResolvedValue([
+        {
+          averageQueueLatencyMs: 1250.75,
+          maximumQueueLatencyMs: 5000,
+        },
+      ]);
+
+      const result = await getQueueLatencyMetrics();
+
+      expect(queryRawMock).toHaveBeenCalledOnce();
+
+      expect(result).toEqual({
+        averageQueueLatencyMs: 1250.75,
+        maximumQueueLatencyMs: 5000,
+      });
+    });
+
+    it('returns null latency aggregates when no execution attempts exist', async () => {
+      queryRawMock.mockResolvedValue([
+        {
+          averageQueueLatencyMs: null,
+          maximumQueueLatencyMs: null,
+        },
+      ]);
+
+      await expect(getQueueLatencyMetrics()).resolves.toEqual({
+        averageQueueLatencyMs: null,
+        maximumQueueLatencyMs: null,
+      });
+    });
+
+    it('handles an empty raw-query result defensively', async () => {
+      queryRawMock.mockResolvedValue([]);
+
+      await expect(getQueueLatencyMetrics()).resolves.toEqual({
+        averageQueueLatencyMs: null,
+        maximumQueueLatencyMs: null,
       });
     });
   });

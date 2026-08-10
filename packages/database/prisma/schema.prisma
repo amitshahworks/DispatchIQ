@@ -230,6 +230,11 @@ model Job {
 }
 
 /// A single execution attempt of a Job by a specific WorkerInstance.
+///
+/// `availableAt` captures the eligibility timestamp that applied when this
+/// specific attempt was claimed. Unlike Job.availableAt, which may later move
+/// forward for retry backoff, this value remains immutable so historical queue
+/// latency can be calculated accurately as `startedAt - availableAt`.
 model JobAttempt {
   id               String        @id @default(uuid())
   jobId            String        @map("job_id")
@@ -237,10 +242,12 @@ model JobAttempt {
   status           AttemptStatus
   workerInstanceId String?       @map("worker_instance_id")
 
-  startedAt  DateTime  @default(now()) @map("started_at")
-  finishedAt DateTime? @map("finished_at")
-  durationMs Int?      @map("duration_ms")
-  error      String?
+  availableAt DateTime  @map("available_at")
+  startedAt   DateTime  @default(now()) @map("started_at")
+  finishedAt  DateTime? @map("finished_at")
+  durationMs  Int?      @map("duration_ms")
+
+  error String?
 
   createdAt DateTime @default(now()) @map("created_at")
 
