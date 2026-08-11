@@ -607,6 +607,9 @@ describe('worker configuration', () => {
     ['WORKER_HEARTBEAT_INTERVAL_MS', '-1'],
     ['WORKER_RETRY_BASE_DELAY_MS', '1.5'],
     ['WORKER_RETRY_MAX_DELAY_MS', 'invalid'],
+    ['WORKER_RECOVERY_INTERVAL_MS', '0'],
+    ['WORKER_STALE_AFTER_MS', '-1'],
+    ['WORKER_RECOVERY_BATCH_LIMIT', '1.5'],
   ])('rejects invalid %s configuration', (variableName, value) => {
     expect(() =>
       readWorkerConfig(
