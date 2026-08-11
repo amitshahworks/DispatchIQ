@@ -470,6 +470,7 @@ describe('API to PostgreSQL to worker integration', () => {
       attemptNumber: 1,
       status: 'COMPLETED',
       workerInstanceId: workerId,
+      availableAt: TEST_AVAILABLE_AT,
     });
 
     expect(completedJob.logs.map((log) => log.event)).toEqual(
@@ -605,6 +606,7 @@ describe('API to PostgreSQL to worker integration', () => {
       attemptNumber: 1,
       status: 'COMPLETED',
       workerInstanceId: workerId,
+      availableAt: TEST_AVAILABLE_AT,
       error: null,
     });
 
