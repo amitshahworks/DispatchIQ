@@ -398,5 +398,21 @@ describe('worker service', () => {
 
       expect(result.oldestActiveHeartbeat).toBeNull();
     });
+
+    it('uses the unified 30000ms stale threshold by default', async () => {
+      const asOf = new Date('2026-08-07T12:00:00.000Z');
+
+      countWorkersByStatusMock.mockResolvedValue([]);
+      countActiveWorkersMock.mockResolvedValue(0);
+      countStaleWorkersMock.mockResolvedValue(0);
+      findOldestActiveHeartbeatMock.mockResolvedValue(null);
+
+      const result = await getWorkerHealth({ asOf });
+
+      expect(result.staleAfterMs).toBe(30_000);
+      expect(countStaleWorkersMock).toHaveBeenCalledWith({
+        staleBefore: new Date('2026-08-07T11:59:30.000Z'),
+      });
+    });
   });
 });

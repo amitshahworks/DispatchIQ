@@ -11,14 +11,38 @@
 const DEFAULT_SIMULATED_DELAY_MS = 25;
 
 /**
- * Resolves after the supplied delay.
+ * Resolves after the supplied delay, or rejects immediately if aborted.
  *
  * @param {number} delayMs Delay duration in milliseconds.
+ * @param {AbortSignal} [signal] Optional cooperative cancellation signal.
  * @returns {Promise<void>}
  */
-function sleep(delayMs) {
-  return new Promise((resolve) => {
-    setTimeout(resolve, delayMs);
+function sleep(delayMs, signal) {
+  if (signal?.aborted) {
+    return Promise.reject(
+      signal.reason instanceof Error ? signal.reason : new Error('Operation aborted.'),
+    );
+  }
+
+  return new Promise((resolve, reject) => {
+    let onAbort;
+
+    const timer = setTimeout(() => {
+      if (signal && onAbort) {
+        signal.removeEventListener('abort', onAbort);
+      }
+
+      resolve();
+    }, delayMs);
+
+    if (signal) {
+      onAbort = () => {
+        clearTimeout(timer);
+        reject(signal.reason instanceof Error ? signal.reason : new Error('Operation aborted.'));
+      };
+
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
   });
 }
 
@@ -96,14 +120,14 @@ export function createEmailHandler({ delayMs = DEFAULT_SIMULATED_DELAY_MS, sleep
     throw new Error('EMAIL handler requires a sleep function.');
   }
 
-  return async function handleEmailJob(job) {
+  return async function handleEmailJob(job, { signal } = {}) {
     if (!job || typeof job !== 'object') {
       throw new Error('EMAIL handler requires a job object.');
     }
 
     const payload = validateEmailPayload(job.payload);
 
-    await sleepFn(delayMs);
+    await (signal ? sleepFn(delayMs, signal) : sleepFn(delayMs));
 
     return {
       jobId: job.id,

@@ -15,24 +15,21 @@ vi.mock('./metrics.service.js', () => ({
   getPlatformMetrics: getPlatformMetricsMock,
 }));
 
-const { getPlatformMetricsController } = await import('./metrics.controller.js');
+const { PROMETHEUS_CONTENT_TYPE, getPlatformMetricsController, getPrometheusMetricsController } =
+  await import('./metrics.controller.js');
 
-/**
- * Creates a minimal Express response mock supporting chained status/json calls.
- *
- * @returns {{
- *   status: ReturnType<typeof vi.fn>,
- *   json: ReturnType<typeof vi.fn>
- * }} Response mock.
- */
 function createResponseMock() {
   const response = {
+    setHeader: vi.fn(),
     status: vi.fn(),
     json: vi.fn(),
+    send: vi.fn(),
   };
 
+  response.setHeader.mockReturnValue(response);
   response.status.mockReturnValue(response);
   response.json.mockReturnValue(response);
+  response.send.mockReturnValue(response);
 
   return response;
 }
@@ -174,6 +171,66 @@ describe('metrics controller', () => {
 
       expect(res.status).not.toHaveBeenCalled();
       expect(res.json).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('getPrometheusMetricsController', () => {
+    it('returns Prometheus exposition text with standard content-type and HTTP 200', async () => {
+      getPlatformMetricsMock.mockResolvedValue({
+        generatedAt: '2026-12-09T10:00:00.000Z',
+        queue: {
+          scheduled: 0,
+          queued: 2,
+          processing: 1,
+          retrying: 0,
+          completed: 4,
+          failed: 0,
+          deadLetter: 1,
+          cancelled: 0,
+          pending: 2,
+          claimable: 2,
+          oldestClaimableJobAgeMs: 1000,
+        },
+        workers: {
+          starting: 0,
+          online: 1,
+          busy: 0,
+          unhealthy: 0,
+          offline: 0,
+          stopping: 0,
+          active: 1,
+          available: 1,
+          stale: 0,
+        },
+        execution: {
+          processing: 1,
+          completed: 4,
+          failed: 0,
+          timedOut: 0,
+          successRate: 100,
+          failureRate: 0,
+          timeoutRate: 0,
+          averageDurationMs: 150,
+          averageQueueLatencyMs: 50,
+          maximumQueueLatencyMs: 100,
+        },
+        throughput: {
+          lastHour: { jobsCreated: 2, jobsCompleted: 2, attemptsCreated: 2 },
+          last24Hours: { jobsCreated: 5, jobsCompleted: 4, attemptsCreated: 5 },
+        },
+      });
+
+      const res = createResponseMock();
+      const next = vi.fn();
+
+      await getPrometheusMetricsController({}, res, next);
+
+      expect(res.setHeader).toHaveBeenCalledWith('Content-Type', PROMETHEUS_CONTENT_TYPE);
+      expect(res.status).toHaveBeenCalledWith(200);
+      expect(res.send).toHaveBeenCalledWith(
+        expect.stringContaining('dispatchiq_jobs_total{status="QUEUED"} 2'),
+      );
+      expect(next).not.toHaveBeenCalled();
     });
   });
 });

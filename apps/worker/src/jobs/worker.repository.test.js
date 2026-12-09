@@ -609,5 +609,105 @@ describe('worker repository', () => {
 
       expect(attemptUpdateManyMock).not.toHaveBeenCalled();
     });
+
+    it('records TIMED_OUT attempt status and timeout metadata when execution times out', async () => {
+      const failedAt = new Date('2026-08-06T10:02:00.000Z');
+      const retryAt = new Date('2026-08-06T10:03:00.000Z');
+
+      jobUpdateManyMock.mockResolvedValue({ count: 1 });
+      attemptUpdateManyMock.mockResolvedValue({ count: 1 });
+      jobFindUniqueMock.mockResolvedValue({ id: 'job-123', status: 'RETRYING' });
+
+      await releaseJobForRetry({
+        jobId: 'job-123',
+        workerId: 'worker-123',
+        attemptId: 'attempt-123',
+        errorMessage: 'Job execution timed out after 30000ms.',
+        retryAt,
+        failedAt,
+        durationMs: 30_000,
+        attemptStatus: 'TIMED_OUT',
+      });
+
+      expect(attemptUpdateManyMock).toHaveBeenCalledWith({
+        where: {
+          id: 'attempt-123',
+          jobId: 'job-123',
+          workerInstanceId: 'worker-123',
+          status: 'PROCESSING',
+        },
+        data: {
+          status: 'TIMED_OUT',
+          finishedAt: failedAt,
+          durationMs: 30_000,
+          error: 'Job execution timed out after 30000ms.',
+        },
+      });
+
+      expect(logCreateMock).toHaveBeenCalledWith({
+        data: expect.objectContaining({
+          event: 'JOB_RETRYING',
+          metadata: expect.objectContaining({
+            reason: 'EXECUTION_TIMEOUT',
+          }),
+        }),
+      });
+    });
+
+    it('records TIMED_OUT attempt status when timeout exhausts max attempts', async () => {
+      const failedAt = new Date('2026-08-06T10:02:00.000Z');
+
+      jobUpdateManyMock.mockResolvedValue({ count: 1 });
+      attemptUpdateManyMock.mockResolvedValue({ count: 1 });
+      jobFindUniqueMock.mockResolvedValue({ id: 'job-123', status: 'DEAD_LETTER' });
+
+      await moveJobToDeadLetter({
+        jobId: 'job-123',
+        workerId: 'worker-123',
+        attemptId: 'attempt-123',
+        errorMessage: 'Job execution timed out after 30000ms.',
+        failedAt,
+        durationMs: 30_000,
+        attemptStatus: 'TIMED_OUT',
+      });
+
+      expect(attemptUpdateManyMock).toHaveBeenCalledWith({
+        where: {
+          id: 'attempt-123',
+          jobId: 'job-123',
+          workerInstanceId: 'worker-123',
+          status: 'PROCESSING',
+        },
+        data: {
+          status: 'TIMED_OUT',
+          finishedAt: failedAt,
+          durationMs: 30_000,
+          error: 'Job execution timed out after 30000ms.',
+        },
+      });
+
+      expect(logCreateMock).toHaveBeenCalledWith({
+        data: expect.objectContaining({
+          event: 'JOB_DEAD_LETTERED',
+          metadata: expect.objectContaining({
+            reason: 'EXECUTION_TIMEOUT',
+          }),
+        }),
+      });
+    });
+
+    it('rejects unsupported failure attempt statuses', () => {
+      expect(() =>
+        releaseJobForRetry({
+          jobId: 'job-123',
+          workerId: 'worker-123',
+          attemptId: 'attempt-123',
+          errorMessage: 'Failure',
+          retryAt: new Date(),
+          durationMs: 100,
+          attemptStatus: 'COMPLETED',
+        }),
+      ).toThrow('Unsupported failure attempt status "COMPLETED".');
+    });
   });
 });

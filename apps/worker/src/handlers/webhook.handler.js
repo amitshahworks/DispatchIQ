@@ -7,19 +7,45 @@
  * retryability, authentication-header, and SSRF protections are implemented.
  */
 
+import { WEBHOOK_SUPPORTED_METHODS } from '@dispatchiq/shared';
+
 const DEFAULT_SIMULATED_DELAY_MS = 25;
 
-const SUPPORTED_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']);
+const SUPPORTED_METHODS = new Set(WEBHOOK_SUPPORTED_METHODS);
 
 /**
- * Resolves after the supplied delay.
+ * Resolves after the supplied delay, or rejects immediately if aborted.
  *
  * @param {number} delayMs Delay duration in milliseconds.
+ * @param {AbortSignal} [signal] Optional cooperative cancellation signal.
  * @returns {Promise<void>}
  */
-function sleep(delayMs) {
-  return new Promise((resolve) => {
-    setTimeout(resolve, delayMs);
+function sleep(delayMs, signal) {
+  if (signal?.aborted) {
+    return Promise.reject(
+      signal.reason instanceof Error ? signal.reason : new Error('Operation aborted.'),
+    );
+  }
+
+  return new Promise((resolve, reject) => {
+    let onAbort;
+
+    const timer = setTimeout(() => {
+      if (signal && onAbort) {
+        signal.removeEventListener('abort', onAbort);
+      }
+
+      resolve();
+    }, delayMs);
+
+    if (signal) {
+      onAbort = () => {
+        clearTimeout(timer);
+        reject(signal.reason instanceof Error ? signal.reason : new Error('Operation aborted.'));
+      };
+
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
   });
 }
 
@@ -109,14 +135,14 @@ export function createWebhookHandler({
     throw new Error('WEBHOOK handler requires a sleep function.');
   }
 
-  return async function handleWebhookJob(job) {
+  return async function handleWebhookJob(job, { signal } = {}) {
     if (!job || typeof job !== 'object') {
       throw new Error('WEBHOOK handler requires a job object.');
     }
 
     const payload = validateWebhookPayload(job.payload);
 
-    await sleepFn(delayMs);
+    await (signal ? sleepFn(delayMs, signal) : sleepFn(delayMs));
 
     return {
       jobId: job.id,

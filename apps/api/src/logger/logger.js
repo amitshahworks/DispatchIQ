@@ -58,6 +58,23 @@ export function createLogger() {
   return pino({
     level: isTest ? 'silent' : isDevelopment ? 'debug' : 'info',
 
+    redact: {
+      paths: [
+        'req.headers.authorization',
+        'req.headers["x-api-key"]',
+        'headers.authorization',
+        'headers["x-api-key"]',
+        '*.password',
+        '*.passwordHash',
+        '*.refreshToken',
+        '*.accessToken',
+        '*.apiKey',
+        '*.secret',
+        '*.token',
+      ],
+      censor: '[REDACTED]',
+    },
+
     base: {
       service: 'dispatchiq-api',
       environment: env.NODE_ENV,

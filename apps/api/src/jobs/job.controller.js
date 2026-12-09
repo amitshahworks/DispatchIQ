@@ -11,7 +11,14 @@
 import { HTTP_STATUS } from '@dispatchiq/shared';
 
 import { asyncHandler } from '../utils/async-handler.js';
-import { cancelJob, createJob, getJob, listJobs } from './job.service.js';
+import {
+  cancelJob,
+  createJob,
+  getJob,
+  listDeadLetterJobs,
+  listJobs,
+  retryDeadLetterJob,
+} from './job.service.js';
 
 /**
  * Creates a job owned by the authenticated user.
@@ -42,12 +49,40 @@ export const listJobsController = asyncHandler(async (req, res) => {
 });
 
 /**
+ * Returns the authenticated user's dead-letter jobs.
+ *
+ * @type {import('express').RequestHandler}
+ */
+export const listDeadLetterJobsController = asyncHandler(async (req, res) => {
+  const result = await listDeadLetterJobs(req.user.id, req.query);
+
+  return res.status(HTTP_STATUS.OK).json({
+    success: true,
+    data: result,
+  });
+});
+
+/**
  * Returns one user-owned job with attempts and lifecycle logs.
  *
  * @type {import('express').RequestHandler}
  */
 export const getJobController = asyncHandler(async (req, res) => {
   const job = await getJob(req.user.id, req.params.jobId);
+
+  return res.status(HTTP_STATUS.OK).json({
+    success: true,
+    data: job,
+  });
+});
+
+/**
+ * Retries a user-owned job from the dead-letter state.
+ *
+ * @type {import('express').RequestHandler}
+ */
+export const retryDeadLetterJobController = asyncHandler(async (req, res) => {
+  const job = await retryDeadLetterJob(req.user.id, req.params.jobId);
 
   return res.status(HTTP_STATUS.OK).json({
     success: true,

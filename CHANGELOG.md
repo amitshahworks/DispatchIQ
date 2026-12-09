@@ -156,3 +156,33 @@ All notable changes to this project are documented here.
 - Added worker service
 - Added worker validation
 - Added comprehensive unit and route tests
+
+---
+
+## Phases 9–12 & Release Preparation (Stages 1–4)
+
+### Metrics, Worker Management, Admin Dashboard & Prometheus
+
+- Added platform metrics API (`GET /api/v1/metrics`), admin dashboard endpoints (`/api/v1/dashboard/overview`, `/system-health`), and worker monitoring APIs (`/api/v1/workers`, `/health`, `/:workerId`).
+- Implemented Prometheus `0.0.4` metrics exposition (`GET /api/v1/metrics/prometheus`) behind `ADMIN` authorization with low-cardinality labels and zero credential/payload leakage.
+
+### Dead Letter Queue & Backend Reliability Hardening
+
+- Completed `listDeadLetterJobs` (`GET /api/v1/jobs/dead-letter`) and atomic `retryDeadLetterJob` (`POST /api/v1/jobs/:jobId/retry`) with ownership enforcement and concurrent `409 JOB_STATE_CONFLICT` protection.
+- Fixed Prisma `P2002` idempotency race conditions in `createJob` and added transactional `JOB_CANCELLED` audit logging.
+- Added Zod job-type-specific ingestion schemas for `EMAIL`, `WEBHOOK`, and `REPORT_GENERATION`.
+- Added bounded worker execution timeouts (`WORKER_EXECUTION_TIMEOUT_MS`) with cooperative `AbortSignal` handling, late-completion guards, and `TIMED_OUT` attempt tracking.
+- Hardened Pino logging and worker error persistence with secret redaction (`redactSensitiveData`).
+- Unified stale-worker thresholds (`WORKER_STALE_AFTER_MS = 30000`) across API metrics, worker health endpoints, and recovery services.
+- Applied non-breaking dependency security updates (`npm audit fix`), reducing advisories to the 3 upstream Prisma CLI `effect` entries (which are excluded from API/worker Docker runtime images).
+
+### Operational Web Dashboard (`apps/web`)
+
+- Built dark-first React 19 + Tailwind CSS v4 dashboard with JWT in-memory + `sessionStorage` single-flight refresh rotation, RBAC navigation (`USER` / `ADMIN`), Workspace Overview, paginated Jobs & dynamic simulated Job Creation modal, Job Detail attempts & audit timeline, Dead Letter Queue manual retry, one-time-reveal API Key Management, Admin Metrics & Analytics, and Worker Monitoring.
+- Added 18 Vitest + React Testing Library tests and verified full-stack flows in headless Chromium with 0 console/page/server errors.
+
+### Production Packaging & CI/CD
+
+- Added multi-stage non-root Dockerfiles for `api`, `worker`, `web` (unprivileged Nginx SPA + `/api/v1/` proxy + CSP headers), and `migrate`.
+- Extended `compose.yaml` for full-stack local orchestration while preserving `dispatchiq_postgres_data`.
+- Added `.github/workflows/ci.yml` covering linting, Prettier, Prisma validation, 889 unit tests, 7 PostgreSQL integration tests, Docker Compose image builds, and dependency vulnerability reporting.

@@ -17,7 +17,7 @@
  * Prisma access remains isolated in the repository layer.
  */
 
-import { HTTP_STATUS } from '@dispatchiq/shared';
+import { HTTP_STATUS, resolveStaleAfterMs } from '@dispatchiq/shared';
 
 import { AppError } from '../utils/app-error.js';
 import {
@@ -41,7 +41,6 @@ const WORKER_STATUSES = Object.freeze([
 
 const DEFAULT_PAGE = 1;
 const DEFAULT_LIMIT = 20;
-const DEFAULT_STALE_AFTER_MS = 60_000;
 
 /**
  * Converts raw grouped worker counts into a stable lifecycle-count object.
@@ -191,7 +190,7 @@ function buildWorkerHealth(worker, asOf, staleAfterMs) {
  */
 export async function listWorkers(
   query = {},
-  { asOf = new Date(), staleAfterMs = DEFAULT_STALE_AFTER_MS } = {},
+  { asOf = new Date(), staleAfterMs = resolveStaleAfterMs() } = {},
 ) {
   const page = query.page ?? DEFAULT_PAGE;
 
@@ -240,7 +239,7 @@ export async function listWorkers(
  */
 export async function getWorker(
   workerId,
-  { asOf = new Date(), staleAfterMs = DEFAULT_STALE_AFTER_MS } = {},
+  { asOf = new Date(), staleAfterMs = resolveStaleAfterMs() } = {},
 ) {
   const worker = await findWorkerDetailsById(workerId);
 
@@ -274,7 +273,7 @@ export async function getWorker(
  */
 export async function getWorkerHealth({
   asOf = new Date(),
-  staleAfterMs = DEFAULT_STALE_AFTER_MS,
+  staleAfterMs = resolveStaleAfterMs(),
 } = {}) {
   const staleBefore = new Date(asOf.getTime() - staleAfterMs);
 

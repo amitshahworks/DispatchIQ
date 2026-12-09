@@ -20,9 +20,16 @@ import {
   cancelJobController,
   createJobController,
   getJobController,
+  listDeadLetterJobsController,
   listJobsController,
+  retryDeadLetterJobController,
 } from './job.controller.js';
-import { createJobSchema, jobIdParamsSchema, listJobsQuerySchema } from './job.validation.js';
+import {
+  createJobSchema,
+  jobIdParamsSchema,
+  listDeadLetterJobsQuerySchema,
+  listJobsQuerySchema,
+} from './job.validation.js';
 
 export const jobRouter = Router();
 
@@ -47,6 +54,34 @@ jobRouter.post('/', authenticateAny, validate(createJobSchema), createJobControl
  * submission rather than account-management operations.
  */
 jobRouter.get('/', authenticate, validate(listJobsQuerySchema, 'query'), listJobsController);
+
+/**
+ * Returns dead-letter jobs owned by the authenticated user.
+ *
+ * Dead-letter inspection is JWT-only because it exposes failed job state and
+ * account-level execution history.
+ *
+ * This static route must remain before `/:jobId` so "dead-letter" is not
+ * interpreted as a job identifier.
+ */
+jobRouter.get(
+  '/dead-letter',
+  authenticate,
+  validate(listDeadLetterJobsQuerySchema, 'query'),
+  listDeadLetterJobsController,
+);
+
+/**
+ * Retries one user-owned job from the dead-letter state.
+ *
+ * Retry remains JWT-only because it is a lifecycle-management operation.
+ */
+jobRouter.post(
+  '/:jobId/retry',
+  authenticate,
+  validate(jobIdParamsSchema, 'params'),
+  retryDeadLetterJobController,
+);
 
 /**
  * Returns one user-owned job with attempts and lifecycle logs.

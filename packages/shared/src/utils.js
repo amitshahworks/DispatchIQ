@@ -1,3 +1,28 @@
+import { WORKER_HEALTH_DEFAULTS } from './constants.js';
+
+/**
+ * Resolves the configured stale-worker threshold in milliseconds, falling back
+ * to the canonical platform default when omitted.
+ *
+ * @param {Record<string, string | undefined>} [source=process.env] Environment source.
+ * @returns {number} Positive integer stale threshold in milliseconds.
+ */
+export function resolveStaleAfterMs(source = process.env) {
+  const rawValue = source?.WORKER_STALE_AFTER_MS;
+
+  if (rawValue === undefined || String(rawValue).trim() === '') {
+    return WORKER_HEALTH_DEFAULTS.STALE_AFTER_MS;
+  }
+
+  const parsed = Number(rawValue);
+
+  if (!Number.isInteger(parsed) || parsed <= 0) {
+    throw new Error('WORKER_STALE_AFTER_MS must be a positive integer.');
+  }
+
+  return parsed;
+}
+
 /**
  * Pauses asynchronous execution for the provided duration.
  *

@@ -35,7 +35,9 @@
     "vitest": "^4.1.10"
   },
   "allowScripts": {
+    "@prisma/engines@7.10.1": true,
     "@prisma/engines@7.9.1": true,
+    "prisma@7.10.1": true,
     "prisma@7.9.1": true
   }
 }

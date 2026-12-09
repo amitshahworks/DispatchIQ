@@ -3,23 +3,92 @@ services:
     image: postgres:17-alpine
     container_name: dispatchiq-postgres
     restart: unless-stopped
-
     environment:
-      POSTGRES_USER: dispatchiq
-      POSTGRES_PASSWORD: dispatchiq_dev_password
-      POSTGRES_DB: dispatchiq
-
+      POSTGRES_USER: ${POSTGRES_USER:-dispatchiq}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-dispatchiq_dev_password}
+      POSTGRES_DB: ${POSTGRES_DB:-dispatchiq}
     ports:
       - '5433:5432'
-
     volumes:
       - dispatchiq_postgres_data:/var/lib/postgresql/data
-
     healthcheck:
-      test: ['CMD-SHELL', 'pg_isready -U dispatchiq -d dispatchiq']
+      test:
+        ['CMD-SHELL', 'pg_isready -U ${POSTGRES_USER:-dispatchiq} -d ${POSTGRES_DB:-dispatchiq}']
       interval: 5s
       timeout: 5s
       retries: 10
+
+  migrate:
+    build:
+      context: .
+      dockerfile: packages/database/Dockerfile
+    restart: 'no'
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-dispatchiq}:${POSTGRES_PASSWORD:-dispatchiq_dev_password}@postgres:5432/${POSTGRES_DB:-dispatchiq}?schema=public
+
+  api:
+    build:
+      context: .
+      dockerfile: apps/api/Dockerfile
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    ports:
+      - '3000:3000'
+    environment:
+      NODE_ENV: production
+      PORT: 3000
+      DATABASE_URL: postgresql://${POSTGRES_USER:-dispatchiq}:${POSTGRES_PASSWORD:-dispatchiq_dev_password}@postgres:5432/${POSTGRES_DB:-dispatchiq}?schema=public
+      CORS_ORIGIN: ${COMPOSE_CORS_ORIGIN:-http://localhost:8080}
+      TRUST_PROXY_HOPS: ${TRUST_PROXY_HOPS:-1}
+      JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET:-dispatchiq_local_compose_dev_secret_change_in_prod}
+      JWT_ACCESS_EXPIRES_IN: ${JWT_ACCESS_EXPIRES_IN:-15m}
+      REFRESH_TOKEN_EXPIRES_DAYS: ${REFRESH_TOKEN_EXPIRES_DAYS:-7}
+      BCRYPT_ROUNDS: ${BCRYPT_ROUNDS:-12}
+      WORKER_STALE_AFTER_MS: ${WORKER_STALE_AFTER_MS:-30000}
+      WORKER_HEARTBEAT_INTERVAL_MS: ${WORKER_HEARTBEAT_INTERVAL_MS:-10000}
+
+  worker:
+    build:
+      context: .
+      dockerfile: apps/worker/Dockerfile
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      NODE_ENV: production
+      DATABASE_URL: postgresql://${POSTGRES_USER:-dispatchiq}:${POSTGRES_PASSWORD:-dispatchiq_dev_password}@postgres:5432/${POSTGRES_DB:-dispatchiq}?schema=public
+      WORKER_HOSTNAME: ${WORKER_HOSTNAME:-dispatchiq-worker-docker}
+      WORKER_POLL_INTERVAL_MS: ${WORKER_POLL_INTERVAL_MS:-1000}
+      WORKER_HEARTBEAT_INTERVAL_MS: ${WORKER_HEARTBEAT_INTERVAL_MS:-10000}
+      WORKER_EXECUTION_TIMEOUT_MS: ${WORKER_EXECUTION_TIMEOUT_MS:-30000}
+      WORKER_RETRY_BASE_DELAY_MS: ${WORKER_RETRY_BASE_DELAY_MS:-1000}
+      WORKER_RETRY_MAX_DELAY_MS: ${WORKER_RETRY_MAX_DELAY_MS:-300000}
+      WORKER_RECOVERY_INTERVAL_MS: ${WORKER_RECOVERY_INTERVAL_MS:-15000}
+      WORKER_STALE_AFTER_MS: ${WORKER_STALE_AFTER_MS:-30000}
+      WORKER_RECOVERY_BATCH_LIMIT: ${WORKER_RECOVERY_BATCH_LIMIT:-100}
+
+  web:
+    build:
+      context: .
+      dockerfile: apps/web/Dockerfile
+      args:
+        VITE_API_BASE_URL: ''
+    restart: unless-stopped
+    depends_on:
+      api:
+        condition: service_healthy
+    ports:
+      - '8080:8080'
 
 volumes:
   dispatchiq_postgres_data:

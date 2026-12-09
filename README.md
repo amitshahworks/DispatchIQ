@@ -1,430 +1,212 @@
 # DispatchIQ
 
-<p align="center">
-  <strong>A Production-Inspired Distributed Background Job Processing Platform</strong>
-</p>
+**A Production-Inspired Distributed Background Job Processing Platform**
 
-<p align="center">
-  Build reliable background job processing with transactional PostgreSQL queues, distributed workers, automatic retries, dead-letter queues, heartbeat monitoring, and crash recovery.
-</p>
+DispatchIQ is a full-stack monorepo task-orchestration platform built with **Node.js 24**, **Express 5**, **PostgreSQL 17**, **Prisma ORM 7**, **React 19**, **Vite 8**, and **Tailwind CSS v4**. It implements transactional PostgreSQL job queues (`FOR UPDATE SKIP LOCKED`), distributed workers with heartbeats and crash recovery, bounded execution timeouts, exponential backoff retries, Dead Letter Queue (DLQ) replay, API-key authentication, Prometheus observability, and a dark-first operational web dashboard.
 
-<p align="center">
-
-![Node.js](https://img.shields.io/badge/Node.js-24.x-339933?logo=node.js&logoColor=white)
-![Express](https://img.shields.io/badge/Express-5-black?logo=express)
-![PostgreSQL](https://img.shields.io/badge/PostgreSQL-17-4169E1?logo=postgresql&logoColor=white)
-![Prisma](https://img.shields.io/badge/Prisma-ORM-2D3748?logo=prisma)
-![Vitest](https://img.shields.io/badge/Vitest-395%2B%20Tests-6E9F18?logo=vitest)
-![Docker](https://img.shields.io/badge/Docker-Enabled-2496ED?logo=docker&logoColor=white)
-![License](https://img.shields.io/badge/License-MIT-blue)
-
-</p>
+> **MVP Handler Note:** `EMAIL`, `WEBHOOK`, and `REPORT_GENERATION` job handlers intentionally run deterministic **simulated execution** inside the worker runtime (validating payloads, checking cooperative `AbortSignal` timeouts, tracking attempts, retries, redacted errors, and audit logs in PostgreSQL) without sending real external emails, outbound HTTP webhooks, or writing report files.
 
 ---
 
-# Overview
+## Architecture
 
-DispatchIQ is a production-inspired distributed task queue built with **Node.js**, **Express**, **PostgreSQL**, and **Prisma ORM**.
-
-It demonstrates how modern backend systems safely execute background jobs across multiple worker processes using transactional database operations, worker coordination, retry scheduling, heartbeat monitoring, stale-worker recovery, and comprehensive lifecycle auditing.
-
-The project focuses on reliability, fault tolerance, and clean software architecture rather than framework complexity.
-
----
-
-# Architecture
-
-```text
-                    Clients
-                       │
-                       ▼
-                REST API (Express)
-                       │
-                       ▼
-                PostgreSQL Database
-                       │
-        ┌──────────────┼──────────────┐
-        ▼              ▼              ▼
-    Worker A       Worker B       Worker C
-        │              │              │
-        └──────────────┼──────────────┘
-                       ▼
-               Job Handler Registry
-          ┌────────┬─────────┬─────────┐
-          ▼        ▼         ▼
-       EMAIL   WEBHOOK   REPORT_GENERATION
+```mermaid
+flowchart LR
+  Clients["Browser / Programmatic Clients"] -->|HTTPS + JWT / X-API-Key| Web["React 19 SPA (Nginx :8080 / Static CDN)"]
+  Clients -->|Direct REST / Prometheus Scrape| API["Express 5 REST API (:3000)"]
+  Web -->|"Proxy /api/v1/* & = /health"| API
+  API -->|"Transactions & Idempotency"| DB[("PostgreSQL 17 (:5433)")]
+  DB -->|"FOR UPDATE SKIP LOCKED"| WorkerA["Worker Process A"]
+  DB -->|"FOR UPDATE SKIP LOCKED"| WorkerB["Worker Process B"]
+  WorkerA --> Handlers["Simulated Handler Registry (EMAIL | WEBHOOK | REPORT_GENERATION)"]
+  WorkerB --> Handlers
 ```
 
 ---
 
-# Key Features
+## Technology Stack
 
-## Authentication
-
-- JWT Access Token authentication
-- Refresh Token rotation
-- Secure bcrypt password hashing
-- Role-Based Access Control (RBAC)
-- Zod request validation
-- Session management
-
----
-
-## Job Management
-
-- Authenticated job creation
-- User-scoped idempotency keys
-- Scheduled jobs
-- Priority queues
-- Paginated job listing
-- Job detail endpoint
-- Lifecycle-aware cancellation
-- Ownership validation
+| Layer                | Technology                                                                                                |
+| :------------------- | :-------------------------------------------------------------------------------------------------------- |
+| **Language**         | JavaScript (ES Modules, Node.js 24)                                                                       |
+| **Backend API**      | Express 5, Zod, Helmet, CORS, Express Rate Limit, Pino, JSON Web Tokens, bcryptjs                         |
+| **Database & Queue** | PostgreSQL 17, Prisma ORM 7 (`@prisma/adapter-pg` + `pg`)                                                 |
+| **Worker Runtime**   | Standalone Node.js 24 worker processes (`FOR UPDATE SKIP LOCKED`)                                         |
+| **Frontend**         | React 19, Vite 8, React Router 7, Tailwind CSS v4, Vitest + React Testing Library                         |
+| **Observability**    | Structured Pino HTTP/lifecycle logging, Admin metrics API, Prometheus `0.0.4` endpoint                    |
+| **Packaging & CI**   | Multi-stage Dockerfiles (`node:24-alpine`, `nginxinc/nginx-unprivileged`), Docker Compose, GitHub Actions |
 
 ---
 
-## Distributed Worker Runtime
+## Distributed PostgreSQL Queue & Reliability Guarantees
 
-- PostgreSQL transactional queue
-- `FOR UPDATE SKIP LOCKED`
-- Multiple worker support
-- Atomic job claiming
-- Worker heartbeat monitoring
-- Graceful startup
-- Graceful shutdown
-- Automatic retry scheduling
-- Exponential backoff
-- Dead Letter Queue
-- Crash recovery
-- Stale worker detection
-- Automatic job recovery
+### Job Lifecycle State Machine
 
----
-
-## Reliability
-
-- Transaction-safe execution
-- Structured lifecycle logging
-- Execution attempt tracking
-- Worker ownership locking
-- Audit history
-- Recovery scheduling
-- Fault-tolerant execution
-
----
-
-## Developer Experience
-
-- Dockerized PostgreSQL
-- Prisma ORM
-- ESLint
-- Prettier
-- Vitest
-- Comprehensive seed data
-- Layered architecture
-
----
-
-# Technology Stack
-
-| Layer            | Technology              |
-| ---------------- | ----------------------- |
-| Language         | JavaScript (ES Modules) |
-| Runtime          | Node.js 24              |
-| API              | Express 5               |
-| Database         | PostgreSQL 17           |
-| ORM              | Prisma ORM 7            |
-| Validation       | Zod                     |
-| Authentication   | JWT                     |
-| Password Hashing | bcrypt                  |
-| Testing          | Vitest                  |
-| Containerization | Docker                  |
-
----
-
-# Project Structure
-
-```text
-DispatchIQ/
-
-apps/
-├── api/
-├── worker/
-└── web/
-
-packages/
-├── database/
-├── shared/
-└── validation/
-
-tests/
-
-docs/
-
-compose.yaml
+```mermaid
+stateDiagram-v2
+  [*] --> SCHEDULED: Future availableAt
+  [*] --> QUEUED: Immediate availableAt
+  SCHEDULED --> PROCESSING: Eligible & claimed by worker
+  QUEUED --> PROCESSING: Claimed via FOR UPDATE SKIP LOCKED
+  PROCESSING --> COMPLETED: Handler succeeds (attempt & ownership guard)
+  PROCESSING --> RETRYING: Handler fails or times out (attempts left)
+  RETRYING --> PROCESSING: Backoff elapsed & re-claimed
+  PROCESSING --> DEAD_LETTER: Attempts exhausted
+  DEAD_LETTER --> QUEUED: Atomic manual DLQ retry (+1 maxAttempts)
+  SCHEDULED --> CANCELLED: Owner cancellation
+  QUEUED --> CANCELLED: Owner cancellation
+  RETRYING --> CANCELLED: Owner cancellation
 ```
 
----
-
-# Database Models
-
-- User
-- RefreshToken
-- APIKey
-- Job
-- JobAttempt
-- JobLog
-- WorkerInstance
+- **Concurrency Control (`FOR UPDATE SKIP LOCKED`):** Workers claim eligible jobs (`status IN ('SCHEDULED', 'QUEUED', 'RETRYING')` and `availableAt <= NOW()`) transactionally using `FOR UPDATE SKIP LOCKED`, preventing double execution across concurrent worker instances.
+- **Idempotency Guarantees:** User-scoped `(userId, idempotencyKey)` uniqueness prevents duplicate job creation under concurrent identical submissions, safely catching Prisma `P2002` races and returning the existing job while isolating accounts.
+- **Bounded Execution Timeouts & Late-Completion Guard:** Each attempt executes under `WORKER_EXECUTION_TIMEOUT_MS` with a cooperative `AbortSignal`. Timed-out attempts record `TIMED_OUT` status; transactional ownership guards (`lockedByWorkerId` + `PROCESSING` check) prevent a slow late-completing handler from overwriting a recovered or reassigned job.
+- **Retry & Exponential Backoff:** Transient failures reschedule with exponential backoff (`WORKER_RETRY_BASE_DELAY_MS` up to `WORKER_RETRY_MAX_DELAY_MS`). Exhausted jobs transition to `DEAD_LETTER`.
+- **Dead Letter Queue (DLQ):** Exhausted jobs remain inspectable with full attempt and redacted audit history (`GET /api/v1/jobs/dead-letter`) and support transactional manual replay (`POST /api/v1/jobs/:jobId/retry`) with concurrency-conflict protection (`409 JOB_STATE_CONFLICT`).
+- **Worker Heartbeats & Crash Recovery:** Workers emit periodic heartbeats (`WORKER_HEARTBEAT_INTERVAL_MS`). Any worker missing heartbeats past the unified `WORKER_STALE_AFTER_MS` threshold (default `30000` ms across API metrics, worker health checks, and recovery) is marked `UNHEALTHY` and its locked `PROCESSING` jobs are reclaimed safely.
 
 ---
 
-# Job Lifecycle
+## Security & Authentication
 
-```text
-SCHEDULED
-      │
-      ▼
-QUEUED
-      │
-      ▼
-PROCESSING
-      │
- ┌────┴────┐
- ▼         ▼
-SUCCESS   FAILURE
- │         │
- ▼         ▼
-COMPLETED RETRYING
-             │
-             ▼
-        PROCESSING
-             │
-             ▼
-       DEAD_LETTER
-```
+- **JWT & Refresh Token Rotation:** Short-lived signed `accessToken` + hashed opaque `refreshToken` stored in PostgreSQL with rotation, logout revocation, and single-flight frontend refresh protection.
+- **API Keys (`X-API-Key`):** Cryptographically random keys stored as SHA-256 hashes, displayed once at creation, scoped strictly to `POST /api/v1/jobs`, and revocable immediately (`POST /api/v1/api-keys/:apiKeyId/revoke`).
+- **Role-Based Access Control (RBAC):** `USER` accounts manage only their own jobs and keys; `ADMIN` endpoints (`/api/v1/metrics*`, `/api/v1/dashboard/*`, `/api/v1/workers/*`) reject non-administrators with `403`.
+- **Secret Redaction & Input Validation:** Request/worker logs and persisted error messages pass through `redactSensitiveData` (scrubbing Bearer tokens, JWTs, API keys, DB credentials, and passwords). All inputs are validated by Zod schemas.
+- **Frontend Token-Storage Tradeoff:** Because the existing backend auth endpoints return `{ accessToken, refreshToken }` in JSON rather than `HttpOnly` refresh cookies, `apps/web` holds `accessToken` strictly in memory and keeps `refreshToken` in tab-scoped `sessionStorage` so browser reloads restore sessions without writing secrets to `localStorage`. Production builds pair with strict `Content-Security-Policy` headers (`script-src 'self'`).
 
 ---
 
-# Worker Lifecycle
+## Prometheus Observability
 
-```text
-STARTING
-     │
-     ▼
-ONLINE
-     │
-     ▼
-BUSY
-     │
-     ▼
-ONLINE
-     │
-     ▼
-STOPPING
-     │
-     ▼
-OFFLINE
-```
+`GET /api/v1/metrics/prometheus` (`ADMIN` Bearer JWT required) serves standard `text/plain; charset=utf-8; version=0.0.4` metrics using bounded low-cardinality labels (`status`, `outcome`, `window`, `metric`) with zero user IDs, job payloads, worker hostnames, or secrets:
+
+- `dispatchiq_jobs_total{status}`
+- `dispatchiq_queue_pending_jobs`, `dispatchiq_queue_claimable_jobs`, `dispatchiq_queue_oldest_claimable_age_seconds`
+- `dispatchiq_workers_total{status}`, `dispatchiq_workers_active`, `dispatchiq_workers_available`, `dispatchiq_workers_stale`
+- `dispatchiq_job_attempts_total{status}`, `dispatchiq_job_execution_rate_percent{outcome}`
+- `dispatchiq_job_execution_avg_duration_seconds`, `dispatchiq_job_queue_latency_avg_seconds`, `dispatchiq_job_queue_latency_max_seconds`
+- `dispatchiq_throughput_window_total{window,metric}`
 
 ---
 
-# API Overview
+## Dashboard Screenshots
 
-| Method | Endpoint           | Description          |
-| ------ | ------------------ | -------------------- |
-| POST   | `/auth/register`   | Register a user      |
-| POST   | `/auth/login`      | Authenticate user    |
-| POST   | `/auth/refresh`    | Refresh access token |
-| POST   | `/auth/logout`     | Revoke refresh token |
-| POST   | `/jobs`            | Create a job         |
-| GET    | `/jobs`            | List jobs            |
-| GET    | `/jobs/:id`        | Job details          |
-| PATCH  | `/jobs/:id/cancel` | Cancel a job         |
+|                Login                 |                  Workspace Overview                  |
+| :----------------------------------: | :--------------------------------------------------: |
+| ![Login](docs/screenshots/login.png) | ![Workspace Overview](docs/screenshots/overview.png) |
 
----
+|      Jobs & Live Worker Execution       |          Job Detail & Audit Timeline           |
+| :-------------------------------------: | :--------------------------------------------: |
+| ![Jobs List](docs/screenshots/jobs.png) | ![Job Detail](docs/screenshots/job-detail.png) |
 
-# Getting Started
+|                   Dead Letter Queue                    |             API Key Management             |
+| :----------------------------------------------------: | :----------------------------------------: |
+| ![Dead Letter Queue](docs/screenshots/dead-letter.png) | ![API Keys](docs/screenshots/api-keys.png) |
 
-## Clone
-
-```bash
-git clone https://github.com/amitshahworks/DispatchIQ.git
-
-cd DispatchIQ
-```
+|              Admin Metrics & Analytics               |              Worker Monitoring & Inspection              |
+| :--------------------------------------------------: | :------------------------------------------------------: |
+| ![Admin Metrics](docs/screenshots/admin-metrics.png) | ![Worker Monitoring](docs/screenshots/admin-workers.png) |
 
 ---
 
-## Install
+## API Reference
+
+| Domain          | Endpoints                                                                                                                                                               | Auth                                                 |
+| :-------------- | :---------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :--------------------------------------------------- |
+| Health & Meta   | `GET /`, `GET /health`                                                                                                                                                  | Public (`GET /health` bypasses client rate limiter)  |
+| Auth            | `POST /api/v1/auth/register`, `POST /api/v1/auth/login`, `POST /api/v1/auth/refresh`, `POST /api/v1/auth/logout`, `GET /api/v1/auth/me`                                 | Public / Bearer JWT (`/me`)                          |
+| Jobs & DLQ      | `POST /api/v1/jobs`, `GET /api/v1/jobs`, `GET /api/v1/jobs/dead-letter`, `GET /api/v1/jobs/:jobId`, `POST /api/v1/jobs/:jobId/cancel`, `POST /api/v1/jobs/:jobId/retry` | Bearer JWT (plus `X-API-Key` on `POST /api/v1/jobs`) |
+| API Keys        | `GET /api/v1/api-keys`, `POST /api/v1/api-keys`, `POST /api/v1/api-keys/:apiKeyId/revoke`                                                                               | Bearer JWT                                           |
+| Admin Metrics   | `GET /api/v1/metrics`, `GET /api/v1/metrics/prometheus`                                                                                                                 | Bearer JWT (`ADMIN`)                                 |
+| Admin Dashboard | `GET /api/v1/dashboard/overview`, `GET /api/v1/dashboard/system-health`                                                                                                 | Bearer JWT (`ADMIN`)                                 |
+| Admin Workers   | `GET /api/v1/workers`, `GET /api/v1/workers/health`, `GET /api/v1/workers/:workerId`                                                                                    | Bearer JWT (`ADMIN`)                                 |
+
+---
+
+## Local Development & Production Docker
+
+### Local Development
 
 ```bash
 npm install
-```
-
----
-
-## Start PostgreSQL
-
-```bash
-docker compose up -d postgres
-```
-
----
-
-## Configure Environment
-
-```bash
 cp .env.example .env
-```
+# Set DATABASE_URL (port 5433 for compose postgres) and JWT_ACCESS_SECRET (>= 32 chars)
 
-Update the environment variables as needed.
-
----
-
-## Generate Prisma Client
-
-```bash
+docker compose up -d postgres
 npm run prisma:generate
-```
-
----
-
-## Apply Database Migration
-
-```bash
-npx prisma migrate dev
-```
-
----
-
-## Seed Development Data
-
-```bash
+npm run prisma:migrate:deploy --workspace=@dispatchiq/database
 npm run prisma:seed
+
+npm run dev:api     # http://localhost:3000
+npm run dev:worker  # Background worker
+npm run dev:web     # http://localhost:5173 (proxies /api/v1 & /health)
 ```
 
----
+### Full-Stack Production Docker Compose
 
-## Run API
+All runtime images run as non-root (`node` UID `1000` in API/worker, `nginx` UID `101` in web) with no embedded `.env` or secrets. An isolated `migrate` service runs `prisma migrate deploy` before `api` and `worker` start:
 
 ```bash
-npm run dev:api
+docker compose up -d --build
+# Frontend + Nginx reverse proxy: http://localhost:8080
+# API: http://localhost:3000
+# PostgreSQL 17: 127.0.0.1:5433 (preserves dispatchiq_postgres_data volume)
 ```
 
----
-
-## Run Worker
-
-```bash
-npm run dev:worker
-```
+To run the local worker against a cloud database without affecting local development `.env`, create an untracked `.env.worker.cloud` from [.env.worker.cloud.example](.env.worker.cloud.example).
 
 ---
 
-# Environment Variables
+## Environment Variables
 
-| Variable                     | Description                 |
-| ---------------------------- | --------------------------- |
-| DATABASE_URL                 | PostgreSQL connection       |
-| PORT                         | API server port             |
-| JWT_ACCESS_SECRET            | JWT signing secret          |
-| JWT_ACCESS_EXPIRES_IN        | Token lifetime              |
-| REFRESH_TOKEN_EXPIRES_DAYS   | Refresh token expiry        |
-| WORKER_HOSTNAME              | Worker identifier           |
-| WORKER_POLL_INTERVAL_MS      | Queue polling interval      |
-| WORKER_HEARTBEAT_INTERVAL_MS | Heartbeat interval          |
-| WORKER_RETRY_BASE_DELAY_MS   | Retry backoff               |
-| WORKER_RETRY_MAX_DELAY_MS    | Maximum retry delay         |
-| WORKER_RECOVERY_INTERVAL_MS  | Recovery scheduler interval |
+See [.env.example](.env.example), [apps/web/.env.example](apps/web/.env.example), and [.env.worker.cloud.example](.env.worker.cloud.example):
+
+- **Database & API:** `DATABASE_URL`, `NODE_ENV`, `PORT`, `CORS_ORIGIN`, `COMPOSE_CORS_ORIGIN`, `TRUST_PROXY_HOPS`
+- **Auth:** `JWT_ACCESS_SECRET`, `JWT_ACCESS_EXPIRES_IN`, `REFRESH_TOKEN_EXPIRES_DAYS`, `BCRYPT_ROUNDS`
+- **Worker & Recovery:** `WORKER_HOSTNAME`, `WORKER_POLL_INTERVAL_MS`, `WORKER_HEARTBEAT_INTERVAL_MS`, `WORKER_EXECUTION_TIMEOUT_MS`, `WORKER_RETRY_BASE_DELAY_MS`, `WORKER_RETRY_MAX_DELAY_MS`, `WORKER_RECOVERY_INTERVAL_MS`, `WORKER_STALE_AFTER_MS`, `WORKER_RECOVERY_BATCH_LIMIT`
+- **Rate Limits:** `API_RATE_LIMIT_*`, `LOGIN_RATE_LIMIT_*`, `REGISTRATION_RATE_LIMIT_*`, `REFRESH_RATE_LIMIT_*`
+- **Frontend:** `VITE_API_BASE_URL`
 
 ---
 
-# Testing
+## Testing & CI Verification
 
-Run the complete test suite.
+Verified local test baseline:
+
+- **889 / 889 unit tests** passing (`npm test` across API, worker, shared, validation, and frontend workspaces — including **18 / 18** React Testing Library frontend tests)
+- **7 / 7 PostgreSQL integration tests** passing (`npm run test:integration`)
 
 ```bash
 npm test
-```
-
-Run integration tests.
-
-```bash
+npm test --workspace=@dispatchiq/web
 npm run test:integration
-```
-
-Validate Prisma schema.
-
-```bash
-npm run prisma:validate
-```
-
-Run linting.
-
-```bash
 npm run lint
+npm run format:check
+npm run prisma:validate
+npm run build --workspace=@dispatchiq/web
 ```
 
-Format code.
-
-```bash
-npm run format
-```
+See [scripts/verify-fullstack.mjs](scripts/verify-fullstack.mjs) for reproducible Playwright Chromium end-to-end verification and [.github/workflows/ci.yml](.github/workflows/ci.yml) for the GitHub Actions CI pipeline.
 
 ---
 
-# Current Progress
+## Known Security Advisories & Runtime Mitigation
 
-## Completed
-
-- Repository Foundation
-- Database Schema
-- Development Seed Data
-- API Foundation
-- Authentication & Authorization
-- Job Management API
-- Distributed Worker Runtime
-- Heartbeat Monitoring
-- Worker Recovery
-- Retry Scheduling
-- Dead Letter Queue
-- Integration Testing
+- `npm audit --omit=dev` reports **3 high-severity upstream advisories** on `effect <=3.22.0` (`GHSA-7589-6fvf-x4pw` ReDoS) pulled via `@prisma/client` optional peer `prisma -> @prisma/config -> effect` (non-breaking fix unavailable without downgrading Prisma to `6.x`).
+- **Docker Runtime Mitigation:** `apps/api/Dockerfile` and `apps/worker/Dockerfile` prune `prisma`, `@prisma/config`, `effect`, `@prisma/engines`, `@prisma/studio-core`, and `@prisma/dev` in their build stages so final runtime containers contain **zero** exposure to the Prisma CLI dependency chain. Only the short-lived `migrate` container invokes `prisma`.
 
 ---
 
-# Quality Metrics
+## Free-Tier Deployment Limitations
 
-- 395+ Automated Unit Tests
-- End-to-End Integration Testing
-- Prisma Schema Validation
-- Dockerized Development Environment
-- PostgreSQL Transactional Queue
-- Layered Architecture
-- Transaction-Safe Worker Coordination
-- Automatic Crash Recovery
-- Fault-Tolerant Job Execution
+- **Neon Free PostgreSQL:** $0/mo, no card required, 1 GB storage, 100 CU-hours/mo, scales to zero after 5 min idle (cold start on wake; frequent worker polling consumes CU-hours).
+- **Cloudflare Pages Free:** $0/mo, unlimited static bandwidth/requests, commercial use allowed (`apps/web` includes `_redirects` and `_headers` for SPA routing and CSP).
+- **Render Free Web Service:** $0/mo for HTTP web services only (512 MB RAM, spins down after 15 min idle, ~1 min cold start); **no free background workers** ($7/mo Starter minimum). Continuous free cloud worker execution without a payment card is not available on Render Free—when a local or external worker is offline, submitted jobs remain safely `QUEUED` / `SCHEDULED` in PostgreSQL until a worker connects.
+- **Oracle Cloud Always Free:** $0/mo A1 Flex ARM VMs capable of running the full Compose stack continuously, but requires credit/debit card verification at signup and enforces capacity + idle reclamation limits.
 
 ---
 
-# Roadmap
-
-- [x] Repository Foundation
-- [x] Database Schema
-- [x] Development Seed Data
-- [x] API Foundation
-- [x] Authentication & Authorization
-- [x] Job Management API
-- [x] Distributed Worker Runtime
-- [x] Worker Recovery
-- [ ] Metrics Dashboard
-- [ ] Worker Monitoring UI
-- [ ] Queue Analytics
-- [ ] Prometheus Metrics
-- [ ] Kubernetes Deployment
-- [ ] CI/CD Pipeline
-
----
-
-# License
+## License
 
 This project is licensed under the MIT License.

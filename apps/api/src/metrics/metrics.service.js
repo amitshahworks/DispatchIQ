@@ -13,6 +13,8 @@
  * changing the database-access layer.
  */
 
+import { resolveStaleAfterMs } from '@dispatchiq/shared';
+
 import {
   countAllJobs,
   countAllWorkers,
@@ -29,8 +31,6 @@ import {
   getAverageAttemptsPerJob,
   getQueueLatencyMetrics,
 } from './metrics.repository.js';
-
-const DEFAULT_STALE_AFTER_MS = 30_000;
 
 const JOB_STATUSES = Object.freeze([
   'SCHEDULED',
@@ -196,7 +196,7 @@ function calculateOldestClaimableAgeMs(job, observationTime) {
  */
 export async function getPlatformMetrics({
   now = new Date(),
-  staleAfterMs = DEFAULT_STALE_AFTER_MS,
+  staleAfterMs = resolveStaleAfterMs(),
 } = {}) {
   assertValidDate(now, 'now');
   assertPositiveInteger(staleAfterMs, 'staleAfterMs');

@@ -17,21 +17,23 @@ import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 
 import { prisma } from '@dispatchiq/database';
+import { WORKER_HEALTH_DEFAULTS } from '@dispatchiq/shared';
 
 import { jobHandlers } from './handlers/index.js';
-import { createJobProcessor } from './jobs/job-processor.js';
+import { createJobProcessor, redactSensitiveData } from './jobs/job-processor.js';
 import { startRecoveryScheduler } from './recovery/recovery-scheduler.js';
 import { createStaleWorkerRecoveryService } from './recovery/stale-worker.service.js';
 import { createWorkerRuntime } from './runtime/worker-runtime.js';
 
 const DEFAULT_POLL_INTERVAL_MS = 1_000;
-const DEFAULT_HEARTBEAT_INTERVAL_MS = 10_000;
+const DEFAULT_HEARTBEAT_INTERVAL_MS = WORKER_HEALTH_DEFAULTS.HEARTBEAT_INTERVAL_MS;
 
 const DEFAULT_RETRY_BASE_DELAY_MS = 1_000;
 const DEFAULT_RETRY_MAX_DELAY_MS = 5 * 60 * 1_000;
+const DEFAULT_EXECUTION_TIMEOUT_MS = WORKER_HEALTH_DEFAULTS.EXECUTION_TIMEOUT_MS;
 
-const DEFAULT_RECOVERY_INTERVAL_MS = 15_000;
-const DEFAULT_STALE_AFTER_MS = 30_000;
+const DEFAULT_RECOVERY_INTERVAL_MS = WORKER_HEALTH_DEFAULTS.RECOVERY_INTERVAL_MS;
+const DEFAULT_STALE_AFTER_MS = WORKER_HEALTH_DEFAULTS.STALE_AFTER_MS;
 const DEFAULT_RECOVERY_BATCH_LIMIT = 100;
 
 /**
@@ -101,6 +103,7 @@ function parsePositiveInteger(rawValue, fallback, variableName) {
  *   heartbeatIntervalMs: number,
  *   retryBaseDelayMs: number,
  *   retryMaxDelayMs: number,
+ *   executionTimeoutMs: number,
  *   recoveryIntervalMs: number,
  *   staleAfterMs: number,
  *   recoveryBatchLimit: number
@@ -137,6 +140,12 @@ export function readWorkerConfig(source = process.env, defaultHostname = os.host
     'WORKER_RETRY_MAX_DELAY_MS',
   );
 
+  const executionTimeoutMs = parsePositiveInteger(
+    source.WORKER_EXECUTION_TIMEOUT_MS,
+    DEFAULT_EXECUTION_TIMEOUT_MS,
+    'WORKER_EXECUTION_TIMEOUT_MS',
+  );
+
   const recoveryIntervalMs = parsePositiveInteger(
     source.WORKER_RECOVERY_INTERVAL_MS,
     DEFAULT_RECOVERY_INTERVAL_MS,
@@ -169,6 +178,7 @@ export function readWorkerConfig(source = process.env, defaultHostname = os.host
     heartbeatIntervalMs,
     retryBaseDelayMs,
     retryMaxDelayMs,
+    executionTimeoutMs,
     recoveryIntervalMs,
     staleAfterMs,
     recoveryBatchLimit,
@@ -176,21 +186,23 @@ export function readWorkerConfig(source = process.env, defaultHostname = os.host
 }
 
 /**
- * Converts an unknown failure into a safe process-log message.
+ * Converts an unknown failure into a safe, redacted process-log message.
  *
  * @param {unknown} error Unknown failure.
- * @returns {string} Loggable message.
+ * @returns {string} Loggable redacted message.
  */
 function getErrorMessage(error) {
+  let rawMessage = '';
+
   if (error instanceof Error && error.message.trim().length > 0) {
-    return error.message;
+    rawMessage = error.message;
+  } else if (typeof error === 'string' && error.trim().length > 0) {
+    rawMessage = error;
   }
 
-  if (typeof error === 'string' && error.trim().length > 0) {
-    return error.trim();
-  }
+  const redacted = redactSensitiveData(rawMessage).trim();
 
-  return 'Unknown worker error.';
+  return redacted.length > 0 ? redacted : 'Unknown worker error.';
 }
 
 /**
@@ -295,6 +307,7 @@ export function createWorkerProcess({
       handlers,
       retryBaseDelayMs: config.retryBaseDelayMs,
       retryMaxDelayMs: config.retryMaxDelayMs,
+      executionTimeoutMs: config.executionTimeoutMs,
     });
 
     if (typeof createdProcessor !== 'function') {

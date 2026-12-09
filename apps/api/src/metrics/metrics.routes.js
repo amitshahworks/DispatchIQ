@@ -12,7 +12,10 @@ import { Router } from 'express';
 
 import { authenticate } from '../middleware/authenticate.js';
 import { authorize } from '../middleware/authorize.js';
-import { getPlatformMetricsController } from './metrics.controller.js';
+import {
+  getPlatformMetricsController,
+  getPrometheusMetricsController,
+} from './metrics.controller.js';
 
 const router = Router();
 
@@ -26,5 +29,13 @@ const router = Router();
  * 3. Delegate metric generation to the controller.
  */
 router.get('/', authenticate, authorize('ADMIN'), getPlatformMetricsController);
+
+/**
+ * Returns platform-wide operational metrics in Prometheus exposition format.
+ *
+ * Restricted to authenticated ADMIN accounts using the same authorization
+ * boundary as the JSON platform metrics endpoint.
+ */
+router.get('/prometheus', authenticate, authorize('ADMIN'), getPrometheusMetricsController);
 
 export { router as metricsRouter };

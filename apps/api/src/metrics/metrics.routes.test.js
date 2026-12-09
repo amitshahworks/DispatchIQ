@@ -16,6 +16,7 @@ const authenticateMock = vi.fn();
 const authorizeMiddlewareMock = vi.fn();
 const authorizeMock = vi.fn(() => authorizeMiddlewareMock);
 const getPlatformMetricsControllerMock = vi.fn();
+const getPrometheusMetricsControllerMock = vi.fn();
 
 vi.mock('../middleware/authenticate.js', () => ({
   authenticate: authenticateMock,
@@ -27,6 +28,7 @@ vi.mock('../middleware/authorize.js', () => ({
 
 vi.mock('./metrics.controller.js', () => ({
   getPlatformMetricsController: getPlatformMetricsControllerMock,
+  getPrometheusMetricsController: getPrometheusMetricsControllerMock,
 }));
 
 const { metricsRouter } = await import('./metrics.routes.js');
@@ -213,6 +215,36 @@ describe('metrics routes', () => {
       expect(authenticateMock).not.toHaveBeenCalled();
       expect(authorizeMiddlewareMock).not.toHaveBeenCalled();
       expect(getPlatformMetricsControllerMock).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('GET /metrics/prometheus', () => {
+    it('enforces authentication and ADMIN authorization before exporting Prometheus metrics', async () => {
+      getPrometheusMetricsControllerMock.mockImplementation((req, res) => {
+        void req;
+        return res.status(200).type('text/plain').send('# TYPE dispatchiq_jobs_total gauge\n');
+      });
+
+      const response = await request(createTestApp()).get('/metrics/prometheus');
+
+      expect(response.status).toBe(200);
+      expect(response.text).toContain('# TYPE dispatchiq_jobs_total gauge');
+      expect(authenticateMock).toHaveBeenCalledOnce();
+      expect(authorizeMiddlewareMock).toHaveBeenCalledOnce();
+      expect(getPrometheusMetricsControllerMock).toHaveBeenCalledOnce();
+    });
+
+    it('rejects non-ADMIN users on GET /metrics/prometheus', async () => {
+      authorizeMiddlewareMock.mockImplementation((_req, _res, next) => {
+        const error = new Error('Insufficient permissions.');
+        error.statusCode = 403;
+        next(error);
+      });
+
+      const response = await request(createTestApp()).get('/metrics/prometheus');
+
+      expect(response.status).toBe(403);
+      expect(getPrometheusMetricsControllerMock).not.toHaveBeenCalled();
     });
   });
 });

@@ -11,6 +11,9 @@ import { HTTP_STATUS } from '@dispatchiq/shared';
 
 import { asyncHandler } from '../utils/async-handler.js';
 import { getPlatformMetrics } from './metrics.service.js';
+import { formatPrometheusMetrics } from './prometheus-formatter.js';
+
+export const PROMETHEUS_CONTENT_TYPE = 'text/plain; version=0.0.4; charset=utf-8';
 
 /**
  * Returns a platform-wide operational metrics snapshot.
@@ -24,4 +27,17 @@ export const getPlatformMetricsController = asyncHandler(async (req, res) => {
     success: true,
     data: metrics,
   });
+});
+
+/**
+ * Returns platform-wide operational metrics formatted for Prometheus scraping.
+ *
+ * @type {import('express').RequestHandler}
+ */
+export const getPrometheusMetricsController = asyncHandler(async (_req, res) => {
+  const metrics = await getPlatformMetrics();
+  const body = formatPrometheusMetrics(metrics);
+
+  res.setHeader('Content-Type', PROMETHEUS_CONTENT_TYPE);
+  return res.status(HTTP_STATUS.OK).send(body);
 });

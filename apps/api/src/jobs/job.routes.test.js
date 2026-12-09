@@ -21,6 +21,8 @@ const createJobControllerMock = vi.fn();
 const listJobsControllerMock = vi.fn();
 const getJobControllerMock = vi.fn();
 const cancelJobControllerMock = vi.fn();
+const listDeadLetterJobsControllerMock = vi.fn();
+const retryDeadLetterJobControllerMock = vi.fn();
 
 vi.mock('../middleware/authenticate-any.js', () => ({
   authenticateAny: authenticateAnyMock,
@@ -35,6 +37,8 @@ vi.mock('./job.controller.js', () => ({
   listJobsController: listJobsControllerMock,
   getJobController: getJobControllerMock,
   cancelJobController: cancelJobControllerMock,
+  listDeadLetterJobsController: listDeadLetterJobsControllerMock,
+  retryDeadLetterJobController: retryDeadLetterJobControllerMock,
 }));
 
 const { jobRouter } = await import('./job.routes.js');
@@ -130,6 +134,24 @@ describe('job routes', () => {
         },
       }),
     );
+
+    listDeadLetterJobsControllerMock.mockImplementation((_req, res) =>
+      res.status(200).json({
+        success: true,
+        data: {
+          endpoint: 'list-dead-letter-jobs',
+        },
+      }),
+    );
+
+    retryDeadLetterJobControllerMock.mockImplementation((_req, res) =>
+      res.status(200).json({
+        success: true,
+        data: {
+          endpoint: 'retry-dead-letter-job',
+        },
+      }),
+    );
   });
 
   describe('authentication policy', () => {
@@ -140,6 +162,7 @@ describe('job routes', () => {
           type: 'EMAIL',
           payload: {
             to: 'amit@example.com',
+            subject: 'Welcome',
           },
         });
 
@@ -175,6 +198,7 @@ describe('job routes', () => {
           type: 'EMAIL',
           payload: {
             to: 'amit@example.com',
+            subject: 'Welcome',
           },
         });
 
@@ -276,6 +300,7 @@ describe('job routes', () => {
           type: 'EMAIL',
           payload: {
             to: 'amit@example.com',
+            subject: 'Welcome',
           },
         });
 
@@ -291,6 +316,7 @@ describe('job routes', () => {
           type: 'EMAIL',
           payload: {
             to: 'amit@example.com',
+            subject: 'Welcome',
           },
           maxAttempts: '5',
         });
@@ -305,6 +331,7 @@ describe('job routes', () => {
         priority: 'MEDIUM',
         payload: {
           to: 'amit@example.com',
+          subject: 'Welcome',
         },
         maxAttempts: 5,
       });
@@ -327,6 +354,27 @@ describe('job routes', () => {
       });
 
       expect(authenticateAnyMock).toHaveBeenCalledOnce();
+      expect(createJobControllerMock).not.toHaveBeenCalled();
+    });
+
+    it('rejects type-specific malformed payload before controller execution', async () => {
+      const response = await request(createTestApp())
+        .post('/jobs')
+        .send({
+          type: 'EMAIL',
+          payload: {
+            to: 'not-an-email',
+          },
+        });
+
+      expect(response.status).toBe(422);
+      expect(response.body).toMatchObject({
+        success: false,
+        error: {
+          code: 'VALIDATION_ERROR',
+          message: 'Request validation failed.',
+        },
+      });
       expect(createJobControllerMock).not.toHaveBeenCalled();
     });
 
@@ -441,6 +489,134 @@ describe('job routes', () => {
 
       expect(response.status).toBe(422);
       expect(listJobsControllerMock).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('GET /jobs/dead-letter', () => {
+    it('keeps dead-letter inspection JWT-only and validates query parameters', async () => {
+      const response = await request(createTestApp()).get('/jobs/dead-letter').query({
+        page: '2',
+        limit: '25',
+        type: 'EMAIL',
+      });
+
+      expect(response.status).toBe(200);
+
+      expect(authenticateMock).toHaveBeenCalledOnce();
+      expect(authenticateAnyMock).not.toHaveBeenCalled();
+
+      expect(listDeadLetterJobsControllerMock).toHaveBeenCalledOnce();
+      expect(getJobControllerMock).not.toHaveBeenCalled();
+
+      const controllerRequest = listDeadLetterJobsControllerMock.mock.calls[0][0];
+
+      expect(controllerRequest.query).toEqual({
+        page: 2,
+        limit: 25,
+        type: 'EMAIL',
+      });
+    });
+
+    it('applies pagination defaults for dead-letter inspection', async () => {
+      const response = await request(createTestApp()).get('/jobs/dead-letter');
+
+      expect(response.status).toBe(200);
+
+      const controllerRequest = listDeadLetterJobsControllerMock.mock.calls[0][0];
+
+      expect(controllerRequest.query).toEqual({
+        page: 1,
+        limit: 20,
+      });
+    });
+
+    it('rejects invalid dead-letter query filters', async () => {
+      const response = await request(createTestApp()).get('/jobs/dead-letter').query({
+        type: 'INVALID_TYPE',
+        limit: '101',
+      });
+
+      expect(response.status).toBe(422);
+      expect(listDeadLetterJobsControllerMock).not.toHaveBeenCalled();
+    });
+
+    it('prevents dead-letter inspection when JWT authentication fails', async () => {
+      authenticateMock.mockImplementation((_req, _res, next) => {
+        const error = Object.assign(new Error('Authentication is required.'), {
+          statusCode: 401,
+          code: 'AUTHENTICATION_REQUIRED',
+        });
+
+        next(error);
+      });
+
+      const response = await request(createTestApp()).get('/jobs/dead-letter');
+
+      expect(response.status).toBe(401);
+
+      expect(response.body).toMatchObject({
+        success: false,
+        error: {
+          code: 'AUTHENTICATION_REQUIRED',
+        },
+      });
+
+      expect(listDeadLetterJobsControllerMock).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('POST /jobs/:jobId/retry', () => {
+    it('keeps dead-letter retry JWT-only', async () => {
+      const jobId = '123e4567-e89b-12d3-a456-426614174000';
+
+      const response = await request(createTestApp()).post(`/jobs/${jobId}/retry`);
+
+      expect(response.status).toBe(200);
+
+      expect(authenticateMock).toHaveBeenCalledOnce();
+      expect(authenticateAnyMock).not.toHaveBeenCalled();
+
+      expect(retryDeadLetterJobControllerMock).toHaveBeenCalledOnce();
+
+      const controllerRequest = retryDeadLetterJobControllerMock.mock.calls[0][0];
+
+      expect(controllerRequest.params).toEqual({
+        jobId,
+      });
+    });
+
+    it('rejects retry with an invalid job identifier', async () => {
+      const response = await request(createTestApp()).post('/jobs/not-a-uuid/retry');
+
+      expect(response.status).toBe(422);
+
+      expect(retryDeadLetterJobControllerMock).not.toHaveBeenCalled();
+    });
+
+    it('prevents dead-letter retry when JWT authentication fails', async () => {
+      authenticateMock.mockImplementation((_req, _res, next) => {
+        const error = Object.assign(new Error('Authentication is required.'), {
+          statusCode: 401,
+          code: 'AUTHENTICATION_REQUIRED',
+        });
+
+        next(error);
+      });
+
+      const jobId = '123e4567-e89b-12d3-a456-426614174000';
+
+      const response = await request(createTestApp()).post(`/jobs/${jobId}/retry`);
+
+      expect(response.status).toBe(401);
+
+      expect(response.body).toMatchObject({
+        success: false,
+        error: {
+          code: 'AUTHENTICATION_REQUIRED',
+        },
+      });
+
+      expect(retryDeadLetterJobControllerMock).not.toHaveBeenCalled();
     });
   });
 

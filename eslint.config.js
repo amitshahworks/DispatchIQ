@@ -23,7 +23,7 @@ export default [
   eslint.configs.recommended,
 
   {
-    files: ['apps/api/**/*.js', 'apps/worker/**/*.js', 'packages/**/*.js'],
+    files: ['apps/api/**/*.js', 'apps/worker/**/*.js', 'packages/**/*.js', 'scripts/**/*.mjs'],
     languageOptions: {
       ecmaVersion: 'latest',
       sourceType: 'module',

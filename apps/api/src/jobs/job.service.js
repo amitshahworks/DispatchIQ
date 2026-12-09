@@ -11,16 +11,64 @@ import { HTTP_STATUS } from '@dispatchiq/shared';
 
 import { AppError } from '../utils/app-error.js';
 import {
+  cancelJob as cancelJobRecord,
+  countDeadLetterJobsForUser,
   countJobsForUser,
   createJob as createJobRecord,
+  findDeadLetterJobsForUser,
   findJobByIdempotencyKey,
   findJobByIdForUser,
   findJobDetailsByIdForUser,
   findJobsForUser,
-  transitionJobStatus,
+  retryDeadLetterJob as retryDeadLetterJobRecord,
 } from './job.repository.js';
 
 const CANCELLABLE_JOB_STATUSES = Object.freeze(['SCHEDULED', 'QUEUED', 'RETRYING']);
+const RETRYABLE_DEAD_LETTER_STATUSES = Object.freeze(['DEAD_LETTER']);
+
+/**
+ * Determines whether an error represents a Prisma P2002 unique-constraint
+ * violation on the per-user job idempotency constraint `(userId, idempotencyKey)`.
+ *
+ * Unrelated unique constraints or database errors return false so they are
+ * never silently swallowed.
+ *
+ * @param {unknown} error Caught persistence error.
+ * @returns {boolean} True when the error matches the idempotency unique key.
+ */
+function isIdempotencyUniqueConstraintError(error) {
+  if (!error || typeof error !== 'object' || error.code !== 'P2002') {
+    return false;
+  }
+
+  const meta = error.meta;
+
+  if (!meta || typeof meta !== 'object') {
+    return true;
+  }
+
+  const target = meta.target;
+
+  if (Array.isArray(target)) {
+    return target.includes('idempotencyKey') || target.includes('idempotency_key');
+  }
+
+  if (typeof target === 'string') {
+    return target.includes('idempotencyKey') || target.includes('idempotency_key');
+  }
+
+  const adapterFields = meta.driverAdapterError?.cause?.constraint?.fields;
+
+  if (Array.isArray(adapterFields)) {
+    return adapterFields.includes('idempotency_key') || adapterFields.includes('idempotencyKey');
+  }
+
+  if (meta.modelName && meta.modelName !== 'Job') {
+    return false;
+  }
+
+  return true;
+}
 
 /**
  * Resolves the initial scheduling state for a newly submitted job.
@@ -89,17 +137,32 @@ export async function createJob(userId, input, now = new Date()) {
     now,
   );
 
-  return createJobRecord({
-    userId,
-    type: input.type,
-    status,
-    priority: input.priority,
-    payload: input.payload,
-    idempotencyKey: input.idempotencyKey,
-    maxAttempts: input.maxAttempts,
-    scheduledAt,
-    availableAt,
-  });
+  try {
+    return await createJobRecord({
+      userId,
+      type: input.type,
+      status,
+      priority: input.priority,
+      payload: input.payload,
+      idempotencyKey: input.idempotencyKey,
+      maxAttempts: input.maxAttempts,
+      scheduledAt,
+      availableAt,
+    });
+  } catch (error) {
+    if (input.idempotencyKey && isIdempotencyUniqueConstraintError(error)) {
+      const existingJob = await findJobByIdempotencyKey({
+        userId,
+        idempotencyKey: input.idempotencyKey,
+      });
+
+      if (existingJob) {
+        return existingJob;
+      }
+    }
+
+    throw error;
+  }
 }
 
 /**
@@ -175,6 +238,113 @@ export async function listJobs(userId, query) {
 }
 
 /**
+ * Returns a paginated list of dead-letter jobs owned by one user.
+ *
+ * @param {string} userId Authenticated user identifier.
+ * @param {{
+ *   page: number,
+ *   limit: number,
+ *   type?: string
+ * }} query Validated dead-letter listing query.
+ * @returns {Promise<{
+ *   items: object[],
+ *   pagination: {
+ *     page: number,
+ *     limit: number,
+ *     totalItems: number,
+ *     totalPages: number
+ *   }
+ * }>} Paginated dead-letter job collection.
+ */
+export async function listDeadLetterJobs(userId, query) {
+  const skip = (query.page - 1) * query.limit;
+
+  const [items, totalItems] = await Promise.all([
+    findDeadLetterJobsForUser({
+      userId,
+      skip,
+      take: query.limit,
+      ...(query.type !== undefined ? { type: query.type } : {}),
+    }),
+    countDeadLetterJobsForUser({
+      userId,
+      ...(query.type !== undefined ? { type: query.type } : {}),
+    }),
+  ]);
+
+  return {
+    items,
+    pagination: {
+      page: query.page,
+      limit: query.limit,
+      totalItems,
+      totalPages: totalItems === 0 ? 0 : Math.ceil(totalItems / query.limit),
+    },
+  };
+}
+
+/**
+ * Requeues a user-owned job from the dead-letter state for another execution
+ * attempt.
+ *
+ * Only jobs currently in DEAD_LETTER status may be retried through this
+ * endpoint. The repository increments maxAttempts, clears stale lock and
+ * error fields, and creates the JOB_QUEUED audit log atomically while
+ * preserving all historical attempts and logs.
+ *
+ * @param {string} userId Authenticated user identifier.
+ * @param {string} jobId Job identifier.
+ * @param {Date} [retriedAt=new Date()] Retry timestamp.
+ * @returns {Promise<object>} Updated queued job with execution history.
+ * @throws {AppError} When the job does not exist, is not dead-lettered, or
+ * changed state concurrently.
+ */
+export async function retryDeadLetterJob(userId, jobId, retriedAt = new Date()) {
+  const existingJob = await findJobByIdForUser({
+    userId,
+    jobId,
+  });
+
+  if (!existingJob) {
+    throw new AppError('Job was not found.', HTTP_STATUS.NOT_FOUND, {
+      code: 'JOB_NOT_FOUND',
+    });
+  }
+
+  if (!RETRYABLE_DEAD_LETTER_STATUSES.includes(existingJob.status)) {
+    throw new AppError(
+      `Job cannot be retried while in ${existingJob.status} status.`,
+      HTTP_STATUS.CONFLICT,
+      {
+        code: 'JOB_NOT_RETRYABLE',
+        details: {
+          currentStatus: existingJob.status,
+          allowedStatuses: RETRYABLE_DEAD_LETTER_STATUSES,
+        },
+      },
+    );
+  }
+
+  const retriedJob = await retryDeadLetterJobRecord({
+    jobId,
+    userId,
+    retriedAt,
+  });
+
+  if (!retriedJob) {
+    throw new AppError(
+      'Job status changed before dead-letter retry could be completed.',
+      HTTP_STATUS.CONFLICT,
+      {
+        code: 'JOB_STATE_CONFLICT',
+      },
+    );
+  }
+
+  return retriedJob;
+}
+
+/**
  * Cancels a user-owned job when its current lifecycle state permits it.
  *
  * Cancellation is allowed only for jobs that have not completed terminal
@@ -212,19 +382,14 @@ export async function cancelJob(userId, jobId, cancelledAt = new Date()) {
     );
   }
 
-  const transition = await transitionJobStatus({
+  const cancelledJob = await cancelJobRecord({
     userId,
     jobId,
     expectedStatuses: CANCELLABLE_JOB_STATUSES,
-    status: 'CANCELLED',
-    data: {
-      cancelledAt,
-      lockedAt: null,
-      lockedByWorkerId: null,
-    },
+    cancelledAt,
   });
 
-  if (transition.count !== 1) {
+  if (!cancelledJob) {
     throw new AppError(
       'Job status changed before cancellation could be completed.',
       HTTP_STATUS.CONFLICT,
@@ -234,8 +399,5 @@ export async function cancelJob(userId, jobId, cancelledAt = new Date()) {
     );
   }
 
-  return findJobByIdForUser({
-    userId,
-    jobId,
-  });
+  return cancelledJob;
 }

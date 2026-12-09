@@ -38,6 +38,7 @@ const workerConfig = Object.freeze({
   heartbeatIntervalMs: 10_000,
   retryBaseDelayMs: 2_000,
   retryMaxDelayMs: 60_000,
+  executionTimeoutMs: 30_000,
   recoveryIntervalMs: 15_000,
   staleAfterMs: 30_000,
   recoveryBatchLimit: 100,
@@ -157,6 +158,8 @@ describe('worker process entrypoint', () => {
       retryBaseDelayMs: workerConfig.retryBaseDelayMs,
 
       retryMaxDelayMs: workerConfig.retryMaxDelayMs,
+
+      executionTimeoutMs: workerConfig.executionTimeoutMs,
     });
 
     expect(worker).toMatchObject({
@@ -231,6 +234,8 @@ describe('worker process entrypoint', () => {
       retryBaseDelayMs: workerConfig.retryBaseDelayMs,
 
       retryMaxDelayMs: workerConfig.retryMaxDelayMs,
+
+      executionTimeoutMs: workerConfig.executionTimeoutMs,
     });
 
     expect(processClaimMock).toHaveBeenCalledWith(claim);
@@ -258,17 +263,19 @@ describe('worker process entrypoint', () => {
     expect(secondWorker).toBe(firstWorker);
   });
 
-  it('reports runtime errors through the configured logger', async () => {
+  it('reports runtime errors through the configured logger with secrets redacted', async () => {
     const workerProcess = createTestWorkerProcess();
 
     await workerProcess.start();
 
     const runtimeOptions = runtimeFactoryMock.mock.calls[0][0];
 
-    runtimeOptions.onError(new Error('Database temporarily unavailable.'));
+    runtimeOptions.onError(
+      new Error('Database connection failed: postgresql://dispatchiq:secret_pw@localhost:5433/db'),
+    );
 
     expect(loggerErrorMock).toHaveBeenCalledWith(
-      '[DispatchIQ Worker] Database temporarily unavailable.',
+      '[DispatchIQ Worker] Database connection failed: postgresql://[REDACTED]:[REDACTED]@localhost:5433/db',
     );
   });
 
@@ -569,6 +576,7 @@ describe('worker configuration', () => {
       heartbeatIntervalMs: 10_000,
       retryBaseDelayMs: 1_000,
       retryMaxDelayMs: 300_000,
+      executionTimeoutMs: 30_000,
       recoveryIntervalMs: 15_000,
       staleAfterMs: 30_000,
       recoveryBatchLimit: 100,
@@ -584,6 +592,7 @@ describe('worker configuration', () => {
           WORKER_HEARTBEAT_INTERVAL_MS: '15000',
           WORKER_RETRY_BASE_DELAY_MS: '3000',
           WORKER_RETRY_MAX_DELAY_MS: '120000',
+          WORKER_EXECUTION_TIMEOUT_MS: '45000',
           WORKER_RECOVERY_INTERVAL_MS: '15000',
           WORKER_STALE_AFTER_MS: '30000',
           WORKER_RECOVERY_BATCH_LIMIT: '100',
@@ -596,6 +605,7 @@ describe('worker configuration', () => {
       heartbeatIntervalMs: 15_000,
       retryBaseDelayMs: 3_000,
       retryMaxDelayMs: 120_000,
+      executionTimeoutMs: 45_000,
       recoveryIntervalMs: 15_000,
       staleAfterMs: 30_000,
       recoveryBatchLimit: 100,
@@ -607,6 +617,7 @@ describe('worker configuration', () => {
     ['WORKER_HEARTBEAT_INTERVAL_MS', '-1'],
     ['WORKER_RETRY_BASE_DELAY_MS', '1.5'],
     ['WORKER_RETRY_MAX_DELAY_MS', 'invalid'],
+    ['WORKER_EXECUTION_TIMEOUT_MS', '0'],
     ['WORKER_RECOVERY_INTERVAL_MS', '0'],
     ['WORKER_STALE_AFTER_MS', '-1'],
     ['WORKER_RECOVERY_BATCH_LIMIT', '1.5'],

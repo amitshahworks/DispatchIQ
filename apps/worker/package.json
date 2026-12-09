@@ -10,6 +10,7 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "@dispatchiq/database": "*"
+    "@dispatchiq/database": "*",
+    "@dispatchiq/shared": "*"
   }
 }

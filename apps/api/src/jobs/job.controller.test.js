@@ -14,15 +14,25 @@ const listJobsMock = vi.fn();
 const getJobMock = vi.fn();
 const cancelJobMock = vi.fn();
 
+const listDeadLetterJobsMock = vi.fn();
+const retryDeadLetterJobMock = vi.fn();
+
 vi.mock('./job.service.js', () => ({
   createJob: createJobMock,
   listJobs: listJobsMock,
   getJob: getJobMock,
   cancelJob: cancelJobMock,
+  listDeadLetterJobs: listDeadLetterJobsMock,
+  retryDeadLetterJob: retryDeadLetterJobMock,
 }));
-
-const { cancelJobController, createJobController, getJobController, listJobsController } =
-  await import('./job.controller.js');
+const {
+  cancelJobController,
+  createJobController,
+  getJobController,
+  listDeadLetterJobsController,
+  listJobsController,
+  retryDeadLetterJobController,
+} = await import('./job.controller.js');
 
 /**
  * Creates a minimal Express response mock with chainable status and JSON
@@ -204,6 +214,154 @@ describe('job controllers', () => {
       );
 
       expect(next).toHaveBeenCalledWith(error);
+      expect(res.status).not.toHaveBeenCalled();
+      expect(res.json).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('listDeadLetterJobsController', () => {
+    it('returns dead-letter jobs successfully', async () => {
+      const req = {
+        user: {
+          id: 'user-123',
+        },
+        query: {
+          page: 2,
+          limit: 10,
+        },
+      };
+
+      const res = createResponseMock();
+
+      const deadLetterJobs = {
+        items: [
+          {
+            id: 'job-123',
+            status: 'DEAD_LETTER',
+          },
+        ],
+        pagination: {
+          page: 2,
+          limit: 10,
+          totalItems: 1,
+          totalPages: 1,
+        },
+      };
+
+      listDeadLetterJobsMock.mockResolvedValue(deadLetterJobs);
+
+      await listDeadLetterJobsController(req, res);
+
+      expect(listDeadLetterJobsMock).toHaveBeenCalledOnce();
+      expect(listDeadLetterJobsMock).toHaveBeenCalledWith('user-123', {
+        page: 2,
+        limit: 10,
+      });
+
+      expect(res.status).toHaveBeenCalledWith(200);
+      expect(res.json).toHaveBeenCalledWith({
+        success: true,
+        data: deadLetterJobs,
+      });
+    });
+
+    it('forwards dead-letter listing service errors to next', async () => {
+      const req = {
+        user: {
+          id: 'user-123',
+        },
+        query: {
+          page: 1,
+          limit: 20,
+        },
+      };
+
+      const res = createResponseMock();
+      const next = vi.fn();
+
+      const error = new Error('Failed to list dead-letter jobs.');
+
+      listDeadLetterJobsMock.mockRejectedValue(error);
+
+      await listDeadLetterJobsController(req, res, next);
+
+      expect(listDeadLetterJobsMock).toHaveBeenCalledOnce();
+      expect(listDeadLetterJobsMock).toHaveBeenCalledWith('user-123', {
+        page: 1,
+        limit: 20,
+      });
+
+      expect(next).toHaveBeenCalledOnce();
+      expect(next).toHaveBeenCalledWith(error);
+
+      expect(res.status).not.toHaveBeenCalled();
+      expect(res.json).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('retryDeadLetterJobController', () => {
+    it('retries a dead-letter job successfully', async () => {
+      const req = {
+        user: {
+          id: 'user-123',
+        },
+        params: {
+          jobId: '123e4567-e89b-12d3-a456-426614174000',
+        },
+      };
+
+      const res = createResponseMock();
+
+      const retriedJob = {
+        id: '123e4567-e89b-12d3-a456-426614174000',
+        status: 'QUEUED',
+      };
+
+      retryDeadLetterJobMock.mockResolvedValue(retriedJob);
+
+      await retryDeadLetterJobController(req, res);
+
+      expect(retryDeadLetterJobMock).toHaveBeenCalledOnce();
+      expect(retryDeadLetterJobMock).toHaveBeenCalledWith(
+        'user-123',
+        '123e4567-e89b-12d3-a456-426614174000',
+      );
+
+      expect(res.status).toHaveBeenCalledWith(200);
+      expect(res.json).toHaveBeenCalledWith({
+        success: true,
+        data: retriedJob,
+      });
+    });
+
+    it('forwards dead-letter retry service errors to next', async () => {
+      const req = {
+        user: {
+          id: 'user-123',
+        },
+        params: {
+          jobId: '123e4567-e89b-12d3-a456-426614174000',
+        },
+      };
+
+      const res = createResponseMock();
+      const next = vi.fn();
+
+      const error = new Error('Failed to retry dead-letter job.');
+
+      retryDeadLetterJobMock.mockRejectedValue(error);
+
+      await retryDeadLetterJobController(req, res, next);
+
+      expect(retryDeadLetterJobMock).toHaveBeenCalledOnce();
+      expect(retryDeadLetterJobMock).toHaveBeenCalledWith(
+        'user-123',
+        '123e4567-e89b-12d3-a456-426614174000',
+      );
+
+      expect(next).toHaveBeenCalledOnce();
+      expect(next).toHaveBeenCalledWith(error);
+
       expect(res.status).not.toHaveBeenCalled();
       expect(res.json).not.toHaveBeenCalled();
     });

@@ -3,7 +3,7 @@
  * @description Unit tests for DispatchIQ authentication business logic.
  */
 
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const findUserByEmailMock = vi.fn();
 const createUserMock = vi.fn();
@@ -259,21 +259,31 @@ describe('authentication service', () => {
   });
 
   describe('refresh', () => {
+    const fixedNow = new Date('2026-08-05T12:00:00.000Z');
     const storedToken = {
       id: 'refresh-token-id',
       userId: 'user-123',
       tokenHash: 'current-token-hash',
       expiresAt: new Date('2026-08-12T12:00:00.000Z'),
       revokedAt: null,
-      createdAt: new Date('2026-08-05T12:00:00.000Z'),
+      createdAt: fixedNow,
       user: {
         id: 'user-123',
         email: 'amit@example.com',
         role: 'USER',
-        createdAt: new Date('2026-08-05T12:00:00.000Z'),
-        updatedAt: new Date('2026-08-05T12:00:00.000Z'),
+        createdAt: fixedNow,
+        updatedAt: fixedNow,
       },
     };
+
+    beforeEach(() => {
+      vi.useFakeTimers();
+      vi.setSystemTime(fixedNow);
+    });
+
+    afterEach(() => {
+      vi.useRealTimers();
+    });
 
     it('rotates a valid refresh token and issues a new token pair', async () => {
       const replacementExpiry = new Date('2026-08-12T12:00:00.000Z');
@@ -397,6 +407,7 @@ describe('authentication service', () => {
         code: 'INVALID_REFRESH_TOKEN',
       });
 
+      expect(rotateRefreshTokenMock).toHaveBeenCalledOnce();
       expect(generateAccessTokenMock).not.toHaveBeenCalled();
     });
   });

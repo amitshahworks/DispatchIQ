@@ -98,6 +98,30 @@ describe('email handler', () => {
       });
     });
 
+    it('aborts cooperatively when the execution signal is aborted', async () => {
+      const handler = createEmailHandler({
+        delayMs: 1_000,
+      });
+
+      const abortController = new AbortController();
+      const executionPromise = handler(
+        {
+          id: 'job-123',
+          payload: {
+            to: 'amit@example.com',
+            subject: 'Abort test',
+          },
+        },
+        {
+          signal: abortController.signal,
+        },
+      );
+
+      abortController.abort(new Error('Job execution timed out after 50ms.'));
+
+      await expect(executionPromise).rejects.toThrow('Job execution timed out after 50ms.');
+    });
+
     it('rejects a missing job object', async () => {
       const handler = createEmailHandler({
         sleepFn: vi.fn(),

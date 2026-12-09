@@ -11,6 +11,7 @@
 
 import 'dotenv/config';
 
+import { WORKER_HEALTH_DEFAULTS } from '@dispatchiq/shared';
 import { z } from 'zod';
 
 const MAX_PORT = 65_535;
@@ -109,157 +110,183 @@ function createRateLimitRequestSchema(defaultValue, variableName) {
 /**
  * Runtime environment validation schema.
  */
-const envSchema = z.object({
-  /**
-   * Current application environment.
-   */
-  NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
+const envSchema = z
+  .object({
+    /**
+     * Current application environment.
+     */
+    NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
 
-  /**
-   * HTTP server port.
-   */
-  PORT: z.coerce
-    .number()
-    .int()
-    .min(1, 'PORT must be at least 1.')
-    .max(MAX_PORT, `PORT cannot exceed ${MAX_PORT}.`)
-    .default(3000),
+    /**
+     * HTTP server port.
+     */
+    PORT: z.coerce
+      .number()
+      .int()
+      .min(1, 'PORT must be at least 1.')
+      .max(MAX_PORT, `PORT cannot exceed ${MAX_PORT}.`)
+      .default(3000),
 
-  /**
-   * Single frontend origin permitted by CORS.
-   */
-  CORS_ORIGIN: z
-    .string()
-    .trim()
-    .min(1, 'CORS_ORIGIN cannot be empty.')
-    .refine(isHttpOrigin, 'CORS_ORIGIN must be a valid HTTP or HTTPS origin.')
-    .default('http://localhost:5173'),
+    /**
+     * Single frontend origin permitted by CORS.
+     */
+    CORS_ORIGIN: z
+      .string()
+      .trim()
+      .min(1, 'CORS_ORIGIN cannot be empty.')
+      .refine(isHttpOrigin, 'CORS_ORIGIN must be a valid HTTP or HTTPS origin.')
+      .default('http://localhost:5173'),
 
-  /**
-   * Number of trusted reverse-proxy hops between the client and DispatchIQ.
-   *
-   * 0 means DispatchIQ is directly exposed and forwarded client-address
-   * headers are not trusted.
-   *
-   * 1 means exactly one trusted proxy/load balancer is expected in front of
-   * the application.
-   *
-   * The value must match the real deployment topology because Express uses
-   * this setting when resolving `req.ip`, which is also used by IP-based
-   * rate limiting.
-   */
-  TRUST_PROXY_HOPS: z.coerce
-    .number()
-    .int()
-    .min(0, 'TRUST_PROXY_HOPS cannot be negative.')
-    .max(MAX_TRUST_PROXY_HOPS, `TRUST_PROXY_HOPS cannot exceed ${MAX_TRUST_PROXY_HOPS}.`)
-    .default(0),
+    /**
+     * Number of trusted reverse-proxy hops between the client and DispatchIQ.
+     *
+     * 0 means DispatchIQ is directly exposed and forwarded client-address
+     * headers are not trusted.
+     *
+     * 1 means exactly one trusted proxy/load balancer is expected in front of
+     * the application.
+     *
+     * The value must match the real deployment topology because Express uses
+     * this setting when resolving `req.ip`, which is also used by IP-based
+     * rate limiting.
+     */
+    TRUST_PROXY_HOPS: z.coerce
+      .number()
+      .int()
+      .min(0, 'TRUST_PROXY_HOPS cannot be negative.')
+      .max(MAX_TRUST_PROXY_HOPS, `TRUST_PROXY_HOPS cannot exceed ${MAX_TRUST_PROXY_HOPS}.`)
+      .default(0),
 
-  /**
-   * Secret used to sign JWT access tokens.
-   */
-  JWT_ACCESS_SECRET: z
-    .string()
-    .trim()
-    .min(32, 'JWT_ACCESS_SECRET must be at least 32 characters long.'),
+    /**
+     * Secret used to sign JWT access tokens.
+     */
+    JWT_ACCESS_SECRET: z
+      .string()
+      .trim()
+      .min(32, 'JWT_ACCESS_SECRET must be at least 32 characters long.'),
 
-  /**
-   * JWT access-token lifetime.
-   *
-   * Examples:
-   *
-   * - 30s
-   * - 15m
-   * - 1h
-   * - 2d
-   */
-  JWT_ACCESS_EXPIRES_IN: z
-    .string()
-    .trim()
-    .regex(
-      JWT_DURATION_PATTERN,
-      'JWT_ACCESS_EXPIRES_IN must be a positive duration using s, m, h, or d.',
-    )
-    .default('15m'),
+    /**
+     * JWT access-token lifetime.
+     *
+     * Examples:
+     *
+     * - 30s
+     * - 15m
+     * - 1h
+     * - 2d
+     */
+    JWT_ACCESS_EXPIRES_IN: z
+      .string()
+      .trim()
+      .regex(
+        JWT_DURATION_PATTERN,
+        'JWT_ACCESS_EXPIRES_IN must be a positive duration using s, m, h, or d.',
+      )
+      .default('15m'),
 
-  /**
-   * Number of days a refresh token remains valid.
-   */
-  REFRESH_TOKEN_EXPIRES_DAYS: z.coerce
-    .number()
-    .int()
-    .min(1, 'REFRESH_TOKEN_EXPIRES_DAYS must be at least 1.')
-    .max(
-      MAX_REFRESH_TOKEN_EXPIRES_DAYS,
-      `REFRESH_TOKEN_EXPIRES_DAYS cannot exceed ${MAX_REFRESH_TOKEN_EXPIRES_DAYS}.`,
-    )
-    .default(7),
+    /**
+     * Number of days a refresh token remains valid.
+     */
+    REFRESH_TOKEN_EXPIRES_DAYS: z.coerce
+      .number()
+      .int()
+      .min(1, 'REFRESH_TOKEN_EXPIRES_DAYS must be at least 1.')
+      .max(
+        MAX_REFRESH_TOKEN_EXPIRES_DAYS,
+        `REFRESH_TOKEN_EXPIRES_DAYS cannot exceed ${MAX_REFRESH_TOKEN_EXPIRES_DAYS}.`,
+      )
+      .default(7),
 
-  /**
-   * bcrypt cost factor used when hashing passwords.
-   */
-  BCRYPT_ROUNDS: z.coerce
-    .number()
-    .int()
-    .min(10, 'BCRYPT_ROUNDS must be at least 10.')
-    .max(14, 'BCRYPT_ROUNDS cannot exceed 14.')
-    .default(12),
+    /**
+     * bcrypt cost factor used when hashing passwords.
+     */
+    BCRYPT_ROUNDS: z.coerce
+      .number()
+      .int()
+      .min(10, 'BCRYPT_ROUNDS must be at least 10.')
+      .max(14, 'BCRYPT_ROUNDS cannot exceed 14.')
+      .default(12),
 
-  /**
-   * Global client API rate-limit window.
-   */
-  API_RATE_LIMIT_WINDOW_MS: createRateLimitWindowSchema(60_000, 'API_RATE_LIMIT_WINDOW_MS'),
+    /**
+     * Global client API rate-limit window.
+     */
+    API_RATE_LIMIT_WINDOW_MS: createRateLimitWindowSchema(60_000, 'API_RATE_LIMIT_WINDOW_MS'),
 
-  /**
-   * Maximum global API requests per client during one window.
-   */
-  API_RATE_LIMIT_MAX_REQUESTS: createRateLimitRequestSchema(120, 'API_RATE_LIMIT_MAX_REQUESTS'),
+    /**
+     * Maximum global API requests per client during one window.
+     */
+    API_RATE_LIMIT_MAX_REQUESTS: createRateLimitRequestSchema(120, 'API_RATE_LIMIT_MAX_REQUESTS'),
 
-  /**
-   * Login brute-force protection window.
-   */
-  LOGIN_RATE_LIMIT_WINDOW_MS: createRateLimitWindowSchema(
-    15 * 60_000,
-    'LOGIN_RATE_LIMIT_WINDOW_MS',
-  ),
+    /**
+     * Login brute-force protection window.
+     */
+    LOGIN_RATE_LIMIT_WINDOW_MS: createRateLimitWindowSchema(
+      15 * 60_000,
+      'LOGIN_RATE_LIMIT_WINDOW_MS',
+    ),
 
-  /**
-   * Maximum counted failed login attempts per client during one window.
-   */
-  LOGIN_RATE_LIMIT_MAX_REQUESTS: createRateLimitRequestSchema(10, 'LOGIN_RATE_LIMIT_MAX_REQUESTS'),
+    /**
+     * Maximum counted failed login attempts per client during one window.
+     */
+    LOGIN_RATE_LIMIT_MAX_REQUESTS: createRateLimitRequestSchema(
+      10,
+      'LOGIN_RATE_LIMIT_MAX_REQUESTS',
+    ),
 
-  /**
-   * Registration abuse-protection window.
-   */
-  REGISTRATION_RATE_LIMIT_WINDOW_MS: createRateLimitWindowSchema(
-    60 * 60_000,
-    'REGISTRATION_RATE_LIMIT_WINDOW_MS',
-  ),
+    /**
+     * Registration abuse-protection window.
+     */
+    REGISTRATION_RATE_LIMIT_WINDOW_MS: createRateLimitWindowSchema(
+      60 * 60_000,
+      'REGISTRATION_RATE_LIMIT_WINDOW_MS',
+    ),
 
-  /**
-   * Maximum registration attempts per client during one window.
-   */
-  REGISTRATION_RATE_LIMIT_MAX_REQUESTS: createRateLimitRequestSchema(
-    5,
-    'REGISTRATION_RATE_LIMIT_MAX_REQUESTS',
-  ),
+    /**
+     * Maximum registration attempts per client during one window.
+     */
+    REGISTRATION_RATE_LIMIT_MAX_REQUESTS: createRateLimitRequestSchema(
+      5,
+      'REGISTRATION_RATE_LIMIT_MAX_REQUESTS',
+    ),
 
-  /**
-   * Refresh-token endpoint protection window.
-   */
-  REFRESH_RATE_LIMIT_WINDOW_MS: createRateLimitWindowSchema(
-    15 * 60_000,
-    'REFRESH_RATE_LIMIT_WINDOW_MS',
-  ),
+    /**
+     * Refresh-token endpoint protection window.
+     */
+    REFRESH_RATE_LIMIT_WINDOW_MS: createRateLimitWindowSchema(
+      15 * 60_000,
+      'REFRESH_RATE_LIMIT_WINDOW_MS',
+    ),
 
-  /**
-   * Maximum refresh requests per client during one window.
-   */
-  REFRESH_RATE_LIMIT_MAX_REQUESTS: createRateLimitRequestSchema(
-    60,
-    'REFRESH_RATE_LIMIT_MAX_REQUESTS',
-  ),
-});
+    /**
+     * Maximum refresh requests per client during one window.
+     */
+    REFRESH_RATE_LIMIT_MAX_REQUESTS: createRateLimitRequestSchema(
+      60,
+      'REFRESH_RATE_LIMIT_MAX_REQUESTS',
+    ),
+
+    /**
+     * Expected worker heartbeat interval in milliseconds.
+     */
+    WORKER_HEARTBEAT_INTERVAL_MS: z.coerce
+      .number()
+      .int()
+      .positive('WORKER_HEARTBEAT_INTERVAL_MS must be a positive integer.')
+      .default(WORKER_HEALTH_DEFAULTS.HEARTBEAT_INTERVAL_MS),
+
+    /**
+     * Age in milliseconds after which an active worker heartbeat is considered stale.
+     */
+    WORKER_STALE_AFTER_MS: z.coerce
+      .number()
+      .int()
+      .positive('WORKER_STALE_AFTER_MS must be a positive integer.')
+      .default(WORKER_HEALTH_DEFAULTS.STALE_AFTER_MS),
+  })
+  .refine((data) => data.WORKER_STALE_AFTER_MS > data.WORKER_HEARTBEAT_INTERVAL_MS, {
+    message: 'WORKER_STALE_AFTER_MS must be greater than WORKER_HEARTBEAT_INTERVAL_MS.',
+    path: ['WORKER_STALE_AFTER_MS'],
+  });
 
 /**
  * Validates raw environment variables and returns an immutable configuration

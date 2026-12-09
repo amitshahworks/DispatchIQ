@@ -215,6 +215,208 @@ export function countJobsForUser({ userId, status, type }) {
 }
 
 /**
+ * Returns dead-letter jobs owned by a specific user.
+ *
+ * Dead-letter inspection is intentionally user-scoped so one account cannot
+ * inspect another account's failed jobs. Pagination and newest-first ordering
+ * match the standard job listing contract.
+ *
+ * @param {{
+ *   userId: string,
+ *   skip: number,
+ *   take: number,
+ *   type?: string
+ * }} input Pagination, optional type filter, and ownership context.
+ * @returns {Promise<object[]>} User-owned dead-letter jobs.
+ */
+export function findDeadLetterJobsForUser({ userId, skip, take, type }) {
+  return prisma.job.findMany({
+    where: {
+      userId,
+      status: 'DEAD_LETTER',
+      ...(type ? { type } : {}),
+    },
+    orderBy: {
+      createdAt: 'desc',
+    },
+    skip,
+    take,
+  });
+}
+
+/**
+ * Counts dead-letter jobs owned by a specific user.
+ *
+ * @param {{ userId: string, type?: string }} input Job ownership context and optional type filter.
+ * @returns {Promise<number>} Number of user-owned dead-letter jobs.
+ */
+export function countDeadLetterJobsForUser({ userId, type }) {
+  return prisma.job.count({
+    where: {
+      userId,
+      status: 'DEAD_LETTER',
+      ...(type ? { type } : {}),
+    },
+  });
+}
+
+/**
+ * Requeues a user-owned dead-letter job for manual execution atomically with
+ * its lifecycle audit log.
+ *
+ * Manual retry grants the job one additional execution attempt by increasing
+ * maxAttempts rather than resetting attemptCount. This preserves the complete
+ * JobAttempt history and keeps attemptNumber globally unique per job.
+ *
+ * The transition is restricted to DEAD_LETTER jobs, clears any stale worker
+ * lock and obsolete execution error before returning the job to the queue,
+ * and emits a JOB_QUEUED audit log inside the same transaction.
+ *
+ * @param {{
+ *   jobId: string,
+ *   userId: string,
+ *   retriedAt: Date
+ * }} input Manual retry context.
+ * @returns {Promise<object | null>} Updated job with attempts and logs, or null
+ * when the job no longer exists in DEAD_LETTER status for the user.
+ */
+export function retryDeadLetterJob({ jobId, userId, retriedAt }) {
+  return prisma.$transaction(async (transaction) => {
+    const transition = await transaction.job.updateMany({
+      where: {
+        id: jobId,
+        userId,
+        status: 'DEAD_LETTER',
+      },
+      data: {
+        status: 'QUEUED',
+        availableAt: retriedAt,
+        lockedAt: null,
+        lockedByWorkerId: null,
+        lastError: null,
+        completedAt: null,
+        cancelledAt: null,
+        maxAttempts: {
+          increment: 1,
+        },
+      },
+    });
+
+    if (transition.count !== 1) {
+      return null;
+    }
+
+    await transaction.jobLog.create({
+      data: {
+        jobId,
+        level: 'INFO',
+        event: 'JOB_QUEUED',
+        message: 'Dead-letter job manually requeued for execution.',
+        metadata: {
+          status: 'QUEUED',
+          previousStatus: 'DEAD_LETTER',
+          availableAt: retriedAt.toISOString(),
+          retriedAt: retriedAt.toISOString(),
+          reason: 'MANUAL_DEAD_LETTER_RETRY',
+        },
+      },
+    });
+
+    return transaction.job.findFirst({
+      where: {
+        id: jobId,
+        userId,
+      },
+      include: {
+        attempts: {
+          orderBy: {
+            attemptNumber: 'asc',
+          },
+        },
+        logs: {
+          orderBy: {
+            createdAt: 'asc',
+          },
+        },
+      },
+    });
+  });
+}
+
+/**
+ * Atomically cancels a user-owned job and records the JOB_CANCELLED audit log
+ * in a single transaction.
+ *
+ * `updateMany` checks both ownership and cancellable lifecycle states so
+ * concurrent cancellation or worker claiming cannot produce duplicate audit
+ * logs or overwrite an incompatible state.
+ *
+ * @param {{
+ *   jobId: string,
+ *   userId: string,
+ *   expectedStatuses: string[],
+ *   cancelledAt: Date
+ * }} input Cancellation context.
+ * @returns {Promise<object | null>} Cancelled job with attempts and logs, or
+ * null when the job no longer exists in an expected cancellable state.
+ */
+export function cancelJob({ jobId, userId, expectedStatuses, cancelledAt }) {
+  return prisma.$transaction(async (transaction) => {
+    const transition = await transaction.job.updateMany({
+      where: {
+        id: jobId,
+        userId,
+        status: {
+          in: expectedStatuses,
+        },
+      },
+      data: {
+        status: 'CANCELLED',
+        cancelledAt,
+        lockedAt: null,
+        lockedByWorkerId: null,
+      },
+    });
+
+    if (transition.count !== 1) {
+      return null;
+    }
+
+    await transaction.jobLog.create({
+      data: {
+        jobId,
+        level: 'INFO',
+        event: 'JOB_CANCELLED',
+        message: 'Job cancelled by user.',
+        metadata: {
+          status: 'CANCELLED',
+          cancelledAt: cancelledAt.toISOString(),
+        },
+      },
+    });
+
+    return transaction.job.findFirst({
+      where: {
+        id: jobId,
+        userId,
+      },
+      include: {
+        attempts: {
+          orderBy: {
+            attemptNumber: 'asc',
+          },
+        },
+        logs: {
+          orderBy: {
+            createdAt: 'asc',
+          },
+        },
+      },
+    });
+  });
+}
+
+/**
  * Atomically changes a user-owned job from one of the expected statuses to a
  * new status.
  *

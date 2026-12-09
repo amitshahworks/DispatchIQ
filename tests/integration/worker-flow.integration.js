@@ -52,6 +52,7 @@ describe('API to PostgreSQL to worker integration', () => {
   const testRunId = randomUUID();
 
   const testEmail = `worker-flow-${testRunId}@dispatchiq.test`;
+  const otherUserEmail = `worker-flow-other-${testRunId}@dispatchiq.test`;
 
   const jwtIdempotencyKey = `worker-flow-jwt-${testRunId}`;
 
@@ -59,13 +60,17 @@ describe('API to PostgreSQL to worker integration', () => {
 
   const apiKeyIdempotencyKey = `worker-flow-api-key-${testRunId}`;
 
+  const deadLetterIdempotencyKey = `worker-flow-dlq-${testRunId}`;
+
   const app = createApp();
 
   const jobIds = [];
 
   let userId;
+  let otherUserId;
   let workerId;
   let accessToken;
+  let otherUserAccessToken;
   let workerProcess;
   let rawApiKey;
   let persistedApiKeyId;
@@ -90,6 +95,21 @@ describe('API to PostgreSQL to worker integration', () => {
     accessToken = generateAccessToken({
       userId: user.id,
       role: user.role,
+    });
+
+    const otherUser = await prisma.user.create({
+      data: {
+        email: otherUserEmail,
+        passwordHash: `integration-only-other-${testRunId}`,
+        role: 'USER',
+      },
+    });
+
+    otherUserId = otherUser.id;
+
+    otherUserAccessToken = generateAccessToken({
+      userId: otherUser.id,
+      role: otherUser.role,
     });
 
     workerProcess = createWorkerProcess({
@@ -181,6 +201,14 @@ describe('API to PostgreSQL to worker integration', () => {
       await prisma.user.deleteMany({
         where: {
           id: userId,
+        },
+      });
+    }
+
+    if (otherUserId) {
+      await prisma.user.deleteMany({
+        where: {
+          id: otherUserId,
         },
       });
     }
@@ -637,5 +665,372 @@ describe('API to PostgreSQL to worker integration', () => {
     });
 
     expect(detailResponse.body.data.attempts).toHaveLength(1);
+  });
+
+  it('moves exhausted jobs to dead-letter, redacts leaked secrets, enforces ownership, and atomically retries them without duplicate transitions', async () => {
+    const createResponse = await request(app)
+      .post('/api/v1/jobs')
+      .set('Authorization', `Bearer ${accessToken}`)
+      .send({
+        type: 'EMAIL',
+        priority: 'MEDIUM',
+
+        payload: {
+          to: 'dlq-integration@example.com',
+          subject: 'Dead-letter integration test',
+        },
+
+        idempotencyKey: deadLetterIdempotencyKey,
+        maxAttempts: 1,
+        availableAt: TEST_AVAILABLE_AT.toISOString(),
+      });
+
+    expect(createResponse.status).toBe(201);
+
+    const jobId = createResponse.body.data.id;
+    jobIds.push(jobId);
+
+    const failingWorker = createWorkerProcess({
+      config: {
+        hostname: `failing-integration-worker-${testRunId}`,
+        pollIntervalMs: 60_000,
+        heartbeatIntervalMs: 60_000,
+        retryBaseDelayMs: 10,
+        retryMaxDelayMs: 100,
+        executionTimeoutMs: 5_000,
+        recoveryIntervalMs: 120_000,
+        staleAfterMs: 180_000,
+        recoveryBatchLimit: 100,
+      },
+      handlers: {
+        EMAIL: async () => {
+          throw new Error(
+            'Provider failed with Authorization: Bearer topsecret_dlq_token and db=postgresql://user:secretpw@db:5432/app',
+          );
+        },
+      },
+      processRef: createProcessAdapter(),
+      logger: silentLogger,
+      databaseClient: {
+        async $disconnect() {},
+      },
+    });
+
+    const failingWorkerInstance = await failingWorker.start();
+
+    try {
+      await failingWorker.getRuntime().pollNow();
+    } finally {
+      await failingWorker.shutdown('INTEGRATION_TEST');
+    }
+
+    const deadLetteredJob = await prisma.job.findUnique({
+      where: {
+        id: jobId,
+      },
+      include: {
+        attempts: true,
+      },
+    });
+
+    expect(deadLetteredJob).toMatchObject({
+      id: jobId,
+      status: 'DEAD_LETTER',
+      attemptCount: 1,
+      maxAttempts: 1,
+    });
+    expect(deadLetteredJob.lastError).toBeTruthy();
+    expect(deadLetteredJob.lastError).not.toContain('topsecret_dlq_token');
+    expect(deadLetteredJob.lastError).not.toContain('secretpw');
+    expect(deadLetteredJob.attempts[0].error).not.toContain('topsecret_dlq_token');
+
+    /*
+     * A different account must neither list nor retry another user's dead-letter job.
+     */
+    const otherListResponse = await request(app)
+      .get('/api/v1/jobs/dead-letter')
+      .set('Authorization', `Bearer ${otherUserAccessToken}`);
+
+    expect(otherListResponse.status).toBe(200);
+    expect(otherListResponse.body.data.items).toEqual([]);
+
+    const otherRetryResponse = await request(app)
+      .post(`/api/v1/jobs/${jobId}/retry`)
+      .set('Authorization', `Bearer ${otherUserAccessToken}`);
+
+    expect(otherRetryResponse.status).toBe(404);
+    expect(otherRetryResponse.body).toMatchObject({
+      success: false,
+      error: {
+        code: 'JOB_NOT_FOUND',
+      },
+    });
+
+    /*
+     * The owning user can inspect the dead-letter queue.
+     */
+    const ownerListResponse = await request(app)
+      .get('/api/v1/jobs/dead-letter')
+      .set('Authorization', `Bearer ${accessToken}`);
+
+    expect(ownerListResponse.status).toBe(200);
+    expect(ownerListResponse.body.data.items.map((item) => item.id)).toContain(jobId);
+
+    /*
+     * Concurrent retry requests must allow exactly one transition while rejecting duplicates.
+     */
+    const [retryA, retryB] = await Promise.all([
+      request(app)
+        .post(`/api/v1/jobs/${jobId}/retry`)
+        .set('Authorization', `Bearer ${accessToken}`),
+      request(app)
+        .post(`/api/v1/jobs/${jobId}/retry`)
+        .set('Authorization', `Bearer ${accessToken}`),
+    ]);
+
+    const statuses = [retryA.status, retryB.status].sort((a, b) => a - b);
+    expect(statuses).toEqual([200, 409]);
+
+    const winningResponse = retryA.status === 200 ? retryA : retryB;
+    const conflictingResponse = retryA.status === 409 ? retryA : retryB;
+
+    expect(winningResponse.body).toMatchObject({
+      success: true,
+      data: {
+        id: jobId,
+        userId,
+        status: 'QUEUED',
+        attemptCount: 1,
+        maxAttempts: 2,
+        lastError: null,
+      },
+    });
+
+    expect(conflictingResponse.body).toMatchObject({
+      success: false,
+      error: {
+        code: 'JOB_STATE_CONFLICT',
+      },
+    });
+
+    /*
+     * Retrying a job that is no longer in DEAD_LETTER must be rejected cleanly.
+     */
+    const repeatRetryResponse = await request(app)
+      .post(`/api/v1/jobs/${jobId}/retry`)
+      .set('Authorization', `Bearer ${accessToken}`);
+
+    expect(repeatRetryResponse.status).toBe(409);
+    expect(repeatRetryResponse.body).toMatchObject({
+      success: false,
+      error: {
+        code: 'JOB_NOT_RETRYABLE',
+      },
+    });
+
+    const persistedAfterRetry = await prisma.job.findUnique({
+      where: {
+        id: jobId,
+      },
+      include: {
+        attempts: {
+          orderBy: {
+            attemptNumber: 'asc',
+          },
+        },
+        logs: {
+          orderBy: {
+            createdAt: 'asc',
+          },
+        },
+      },
+    });
+
+    expect(persistedAfterRetry).toMatchObject({
+      id: jobId,
+      status: 'QUEUED',
+      attemptCount: 1,
+      maxAttempts: 2,
+      lastError: null,
+      lockedAt: null,
+      lockedByWorkerId: null,
+    });
+
+    expect(persistedAfterRetry.attempts).toHaveLength(1);
+    expect(persistedAfterRetry.attempts[0].status).toBe('FAILED');
+
+    const queuedLogs = persistedAfterRetry.logs.filter((log) => log.event === 'JOB_QUEUED');
+    expect(queuedLogs).toHaveLength(2);
+    expect(persistedAfterRetry.logs.map((log) => log.event)).toEqual(
+      expect.arrayContaining(['JOB_QUEUED', 'JOB_PROCESSING', 'JOB_DEAD_LETTERED']),
+    );
+
+    /*
+     * Healthy worker can claim and complete the retried job while preserving attempt #1 history.
+     * Prioritize deterministic test eligibility ahead of any seeded dev records.
+     */
+    await prisma.job.update({
+      where: {
+        id: jobId,
+      },
+      data: {
+        priority: 'HIGH',
+        availableAt: TEST_AVAILABLE_AT,
+      },
+    });
+
+    await workerProcess.getRuntime().pollNow();
+
+    const completedAfterRetry = await prisma.job.findUnique({
+      where: {
+        id: jobId,
+      },
+      include: {
+        attempts: {
+          orderBy: {
+            attemptNumber: 'asc',
+          },
+        },
+      },
+    });
+
+    expect(completedAfterRetry).toMatchObject({
+      id: jobId,
+      status: 'COMPLETED',
+      attemptCount: 2,
+      maxAttempts: 2,
+      lastError: null,
+    });
+    expect(completedAfterRetry.attempts.map((a) => a.status)).toEqual(['FAILED', 'COMPLETED']);
+
+    await prisma.jobAttempt.deleteMany({
+      where: {
+        workerInstanceId: failingWorkerInstance.id,
+      },
+    });
+    await prisma.workerInstance.deleteMany({
+      where: {
+        id: failingWorkerInstance.id,
+      },
+    });
+  });
+
+  it('handles concurrent idempotent job submissions safely across PostgreSQL and preserves per-user isolation', async () => {
+    const sharedKey = `concurrent-idemp-${testRunId}`;
+
+    const payload = {
+      type: 'WEBHOOK',
+      priority: 'HIGH',
+      payload: {
+        url: 'https://example.com/webhooks/concurrent',
+        method: 'POST',
+      },
+      idempotencyKey: sharedKey,
+      availableAt: new Date(Date.now() + 300_000).toISOString(),
+    };
+
+    const [respA, respB, respC] = await Promise.all([
+      request(app).post('/api/v1/jobs').set('Authorization', `Bearer ${accessToken}`).send(payload),
+      request(app).post('/api/v1/jobs').set('Authorization', `Bearer ${accessToken}`).send(payload),
+      request(app).post('/api/v1/jobs').set('Authorization', `Bearer ${accessToken}`).send(payload),
+    ]);
+
+    expect(respA.status).toBe(201);
+    expect(respB.status).toBe(201);
+    expect(respC.status).toBe(201);
+
+    const returnedIds = new Set([respA.body.data.id, respB.body.data.id, respC.body.data.id]);
+    expect(returnedIds.size).toBe(1);
+
+    const ownerJobId = respA.body.data.id;
+    jobIds.push(ownerJobId);
+
+    const ownerCount = await prisma.job.count({
+      where: {
+        userId,
+        idempotencyKey: sharedKey,
+      },
+    });
+    expect(ownerCount).toBe(1);
+
+    /*
+     * Another user reusing the same idempotencyKey must receive their own distinct job.
+     */
+    const otherUserResp = await request(app)
+      .post('/api/v1/jobs')
+      .set('Authorization', `Bearer ${otherUserAccessToken}`)
+      .send(payload);
+
+    expect(otherUserResp.status).toBe(201);
+    expect(otherUserResp.body.data.id).not.toBe(ownerJobId);
+    jobIds.push(otherUserResp.body.data.id);
+  });
+
+  it('atomically cancels a job with a single JOB_CANCELLED audit log under concurrent cancellation requests', async () => {
+    const createResponse = await request(app)
+      .post('/api/v1/jobs')
+      .set('Authorization', `Bearer ${accessToken}`)
+      .send({
+        type: 'REPORT_GENERATION',
+        payload: {
+          report: 'audit-cancel-report',
+          format: 'PDF',
+        },
+        availableAt: new Date(Date.now() + 300_000).toISOString(),
+      });
+
+    expect(createResponse.status).toBe(201);
+    const jobId = createResponse.body.data.id;
+    jobIds.push(jobId);
+
+    const [cancelA, cancelB] = await Promise.all([
+      request(app)
+        .post(`/api/v1/jobs/${jobId}/cancel`)
+        .set('Authorization', `Bearer ${accessToken}`),
+      request(app)
+        .post(`/api/v1/jobs/${jobId}/cancel`)
+        .set('Authorization', `Bearer ${accessToken}`),
+    ]);
+
+    expect([cancelA.status, cancelB.status].sort((a, b) => a - b)).toEqual([200, 409]);
+
+    const persisted = await prisma.job.findUnique({
+      where: { id: jobId },
+      include: {
+        logs: {
+          orderBy: { createdAt: 'asc' },
+        },
+      },
+    });
+
+    expect(persisted.status).toBe('CANCELLED');
+    expect(persisted.cancelledAt).toBeInstanceOf(Date);
+    expect(persisted.logs.filter((log) => log.event === 'JOB_CANCELLED')).toHaveLength(1);
+  });
+
+  it('rejects malformed job payloads at ingestion before persisting to PostgreSQL', async () => {
+    const invalidKey = `invalid-payload-${testRunId}`;
+
+    const badEmail = await request(app)
+      .post('/api/v1/jobs')
+      .set('Authorization', `Bearer ${accessToken}`)
+      .send({
+        type: 'EMAIL',
+        idempotencyKey: invalidKey,
+        payload: {
+          to: 'not-an-email',
+        },
+      });
+
+    expect(badEmail.status).toBe(422);
+    expect(badEmail.body.error.code).toBe('VALIDATION_ERROR');
+
+    const persistedCount = await prisma.job.count({
+      where: {
+        userId,
+        idempotencyKey: invalidKey,
+      },
+    });
+    expect(persistedCount).toBe(0);
   });
 });

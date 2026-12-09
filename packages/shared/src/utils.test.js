@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { clamp, sleep } from './utils.js';
+import { clamp, resolveStaleAfterMs, sleep } from './utils.js';
 
 describe('shared utilities', () => {
   describe('clamp', () => {
@@ -28,6 +28,26 @@ describe('shared utilities', () => {
 
     it('rejects negative durations', () => {
       expect(() => sleep(-1)).toThrow(TypeError);
+    });
+  });
+
+  describe('resolveStaleAfterMs', () => {
+    it('defaults to 30000ms when omitted or blank', () => {
+      expect(resolveStaleAfterMs({})).toBe(30_000);
+      expect(resolveStaleAfterMs({ WORKER_STALE_AFTER_MS: '   ' })).toBe(30_000);
+    });
+
+    it('parses a positive integer threshold', () => {
+      expect(resolveStaleAfterMs({ WORKER_STALE_AFTER_MS: '45000' })).toBe(45_000);
+    });
+
+    it('rejects invalid stale thresholds', () => {
+      expect(() => resolveStaleAfterMs({ WORKER_STALE_AFTER_MS: '0' })).toThrow(
+        'WORKER_STALE_AFTER_MS must be a positive integer.',
+      );
+      expect(() => resolveStaleAfterMs({ WORKER_STALE_AFTER_MS: 'invalid' })).toThrow(
+        'WORKER_STALE_AFTER_MS must be a positive integer.',
+      );
     });
   });
 });

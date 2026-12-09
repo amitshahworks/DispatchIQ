@@ -12,6 +12,8 @@
  * ordinary handler failures follow consistent scheduling rules.
  */
 
+import { WORKER_HEALTH_DEFAULTS } from '@dispatchiq/shared';
+
 import { calculateRetryDelayMs } from '../jobs/job-processor.js';
 import {
   findProcessingJobsLockedByWorker,
@@ -22,7 +24,7 @@ import {
   recoverJobToDeadLetter,
 } from './stale-worker.repository.js';
 
-const DEFAULT_STALE_AFTER_MS = 30_000;
+const DEFAULT_STALE_AFTER_MS = WORKER_HEALTH_DEFAULTS.STALE_AFTER_MS;
 const DEFAULT_RETRY_BASE_DELAY_MS = 1_000;
 const DEFAULT_RETRY_MAX_DELAY_MS = 5 * 60 * 1_000;
 const DEFAULT_STALE_WORKER_LIMIT = 100;

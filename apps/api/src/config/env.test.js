@@ -48,6 +48,10 @@ describe('parseEnv', () => {
       REFRESH_RATE_LIMIT_WINDOW_MS: 900_000,
 
       REFRESH_RATE_LIMIT_MAX_REQUESTS: 60,
+
+      WORKER_HEARTBEAT_INTERVAL_MS: 10_000,
+
+      WORKER_STALE_AFTER_MS: 30_000,
     });
   });
 
@@ -84,6 +88,10 @@ describe('parseEnv', () => {
       REFRESH_RATE_LIMIT_WINDOW_MS: '300000',
 
       REFRESH_RATE_LIMIT_MAX_REQUESTS: '30',
+
+      WORKER_HEARTBEAT_INTERVAL_MS: '15000',
+
+      WORKER_STALE_AFTER_MS: '45000',
     });
 
     expect(config).toEqual({
@@ -118,7 +126,21 @@ describe('parseEnv', () => {
       REFRESH_RATE_LIMIT_WINDOW_MS: 300_000,
 
       REFRESH_RATE_LIMIT_MAX_REQUESTS: 30,
+
+      WORKER_HEARTBEAT_INTERVAL_MS: 15_000,
+
+      WORKER_STALE_AFTER_MS: 45_000,
     });
+  });
+
+  it('rejects WORKER_STALE_AFTER_MS when it does not exceed WORKER_HEARTBEAT_INTERVAL_MS', () => {
+    expect(() =>
+      parseEnv({
+        JWT_ACCESS_SECRET: VALID_JWT_SECRET,
+        WORKER_HEARTBEAT_INTERVAL_MS: '10000',
+        WORKER_STALE_AFTER_MS: '10000',
+      }),
+    ).toThrow('Invalid environment configuration.');
   });
 
   it('rejects an unsupported environment name', () => {

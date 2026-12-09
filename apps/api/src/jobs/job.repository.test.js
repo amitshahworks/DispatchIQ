@@ -14,9 +14,23 @@ const jobFindFirstMock = vi.fn();
 const jobFindManyMock = vi.fn();
 const jobCountMock = vi.fn();
 const jobUpdateManyMock = vi.fn();
+const jobLogCreateMock = vi.fn();
+
+const transactionMock = {
+  job: {
+    updateMany: jobUpdateManyMock,
+    findFirst: jobFindFirstMock,
+  },
+  jobLog: {
+    create: jobLogCreateMock,
+  },
+};
+
+const prismaTransactionMock = vi.fn(async (callback) => callback(transactionMock));
 
 vi.mock('@dispatchiq/database', () => ({
   prisma: {
+    $transaction: prismaTransactionMock,
     job: {
       create: jobCreateMock,
       findUnique: jobFindUniqueMock,
@@ -29,12 +43,16 @@ vi.mock('@dispatchiq/database', () => ({
 }));
 
 const {
+  cancelJob,
+  countDeadLetterJobsForUser,
   countJobsForUser,
   createJob,
+  findDeadLetterJobsForUser,
   findJobByIdempotencyKey,
   findJobByIdForUser,
   findJobDetailsByIdForUser,
   findJobsForUser,
+  retryDeadLetterJob,
   transitionJobStatus,
 } = await import('./job.repository.js');
 
@@ -351,6 +369,321 @@ describe('job repository', () => {
       });
 
       expect(count).toBe(4);
+    });
+  });
+
+  describe('findDeadLetterJobsForUser', () => {
+    it('returns only dead-letter jobs owned by the user', async () => {
+      jobFindManyMock.mockResolvedValue([]);
+
+      await findDeadLetterJobsForUser({
+        userId: 'user-123',
+        skip: 20,
+        take: 20,
+      });
+
+      expect(jobFindManyMock).toHaveBeenCalledWith({
+        where: {
+          userId: 'user-123',
+          status: 'DEAD_LETTER',
+        },
+        orderBy: {
+          createdAt: 'desc',
+        },
+        skip: 20,
+        take: 20,
+      });
+    });
+
+    it('applies optional type filtering for user dead-letter jobs', async () => {
+      jobFindManyMock.mockResolvedValue([]);
+
+      await findDeadLetterJobsForUser({
+        userId: 'user-123',
+        skip: 0,
+        take: 10,
+        type: 'EMAIL',
+      });
+
+      expect(jobFindManyMock).toHaveBeenCalledWith({
+        where: {
+          userId: 'user-123',
+          status: 'DEAD_LETTER',
+          type: 'EMAIL',
+        },
+        orderBy: {
+          createdAt: 'desc',
+        },
+        skip: 0,
+        take: 10,
+      });
+    });
+  });
+
+  describe('countDeadLetterJobsForUser', () => {
+    it('counts only dead-letter jobs owned by the user', async () => {
+      jobCountMock.mockResolvedValue(4);
+
+      const count = await countDeadLetterJobsForUser({
+        userId: 'user-123',
+      });
+
+      expect(jobCountMock).toHaveBeenCalledWith({
+        where: {
+          userId: 'user-123',
+          status: 'DEAD_LETTER',
+        },
+      });
+
+      expect(count).toBe(4);
+    });
+
+    it('counts dead-letter jobs matching an optional type filter', async () => {
+      jobCountMock.mockResolvedValue(2);
+
+      const count = await countDeadLetterJobsForUser({
+        userId: 'user-123',
+        type: 'WEBHOOK',
+      });
+
+      expect(jobCountMock).toHaveBeenCalledWith({
+        where: {
+          userId: 'user-123',
+          status: 'DEAD_LETTER',
+          type: 'WEBHOOK',
+        },
+      });
+
+      expect(count).toBe(2);
+    });
+  });
+
+  describe('retryDeadLetterJob', () => {
+    it('atomically requeues a user-owned dead-letter job and creates an audit log', async () => {
+      const retriedAt = new Date('2026-08-09T10:00:00.000Z');
+      const updatedJob = {
+        id: 'job-123',
+        userId: 'user-123',
+        status: 'QUEUED',
+        availableAt: retriedAt,
+        lastError: null,
+        maxAttempts: 4,
+        attempts: [{ id: 'attempt-1', attemptNumber: 1, status: 'FAILED' }],
+        logs: [{ id: 'log-2', event: 'JOB_QUEUED' }],
+      };
+
+      jobUpdateManyMock.mockResolvedValue({
+        count: 1,
+      });
+      jobLogCreateMock.mockResolvedValue({
+        id: 'log-2',
+      });
+      jobFindFirstMock.mockResolvedValue(updatedJob);
+
+      const result = await retryDeadLetterJob({
+        jobId: 'job-123',
+        userId: 'user-123',
+        retriedAt,
+      });
+
+      expect(prismaTransactionMock).toHaveBeenCalledOnce();
+
+      expect(jobUpdateManyMock).toHaveBeenCalledWith({
+        where: {
+          id: 'job-123',
+          userId: 'user-123',
+          status: 'DEAD_LETTER',
+        },
+        data: {
+          status: 'QUEUED',
+          availableAt: retriedAt,
+          lockedAt: null,
+          lockedByWorkerId: null,
+          lastError: null,
+          completedAt: null,
+          cancelledAt: null,
+          maxAttempts: {
+            increment: 1,
+          },
+        },
+      });
+
+      expect(jobLogCreateMock).toHaveBeenCalledWith({
+        data: {
+          jobId: 'job-123',
+          level: 'INFO',
+          event: 'JOB_QUEUED',
+          message: 'Dead-letter job manually requeued for execution.',
+          metadata: {
+            status: 'QUEUED',
+            previousStatus: 'DEAD_LETTER',
+            availableAt: retriedAt.toISOString(),
+            retriedAt: retriedAt.toISOString(),
+            reason: 'MANUAL_DEAD_LETTER_RETRY',
+          },
+        },
+      });
+
+      expect(jobFindFirstMock).toHaveBeenCalledWith({
+        where: {
+          id: 'job-123',
+          userId: 'user-123',
+        },
+        include: {
+          attempts: {
+            orderBy: {
+              attemptNumber: 'asc',
+            },
+          },
+          logs: {
+            orderBy: {
+              createdAt: 'asc',
+            },
+          },
+        },
+      });
+
+      expect(result).toEqual(updatedJob);
+    });
+
+    it('returns null without writing an audit log when the job cannot transition', async () => {
+      const retriedAt = new Date('2026-08-09T10:00:00.000Z');
+
+      jobUpdateManyMock.mockResolvedValue({
+        count: 0,
+      });
+
+      const result = await retryDeadLetterJob({
+        jobId: 'job-123',
+        userId: 'user-123',
+        retriedAt,
+      });
+
+      expect(prismaTransactionMock).toHaveBeenCalledOnce();
+      expect(jobLogCreateMock).not.toHaveBeenCalled();
+      expect(jobFindFirstMock).not.toHaveBeenCalled();
+      expect(result).toBeNull();
+    });
+
+    it('propagates transaction failures', async () => {
+      const retriedAt = new Date('2026-08-09T10:00:00.000Z');
+      const dbError = new Error('Transaction rolled back.');
+
+      jobUpdateManyMock.mockResolvedValue({
+        count: 1,
+      });
+      jobLogCreateMock.mockRejectedValue(dbError);
+
+      await expect(
+        retryDeadLetterJob({
+          jobId: 'job-123',
+          userId: 'user-123',
+          retriedAt,
+        }),
+      ).rejects.toThrow('Transaction rolled back.');
+
+      expect(jobFindFirstMock).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('cancelJob', () => {
+    it('atomically cancels a user-owned job and creates a JOB_CANCELLED audit log', async () => {
+      const cancelledAt = new Date('2026-08-06T09:00:00.000Z');
+      const cancelledJob = {
+        id: 'job-123',
+        userId: 'user-123',
+        status: 'CANCELLED',
+        cancelledAt,
+        attempts: [],
+        logs: [{ id: 'log-2', event: 'JOB_CANCELLED' }],
+      };
+
+      jobUpdateManyMock.mockResolvedValue({
+        count: 1,
+      });
+      jobLogCreateMock.mockResolvedValue({
+        id: 'log-2',
+      });
+      jobFindFirstMock.mockResolvedValue(cancelledJob);
+
+      const result = await cancelJob({
+        jobId: 'job-123',
+        userId: 'user-123',
+        expectedStatuses: ['SCHEDULED', 'QUEUED', 'RETRYING'],
+        cancelledAt,
+      });
+
+      expect(prismaTransactionMock).toHaveBeenCalledOnce();
+
+      expect(jobUpdateManyMock).toHaveBeenCalledWith({
+        where: {
+          id: 'job-123',
+          userId: 'user-123',
+          status: {
+            in: ['SCHEDULED', 'QUEUED', 'RETRYING'],
+          },
+        },
+        data: {
+          status: 'CANCELLED',
+          cancelledAt,
+          lockedAt: null,
+          lockedByWorkerId: null,
+        },
+      });
+
+      expect(jobLogCreateMock).toHaveBeenCalledWith({
+        data: {
+          jobId: 'job-123',
+          level: 'INFO',
+          event: 'JOB_CANCELLED',
+          message: 'Job cancelled by user.',
+          metadata: {
+            status: 'CANCELLED',
+            cancelledAt: cancelledAt.toISOString(),
+          },
+        },
+      });
+
+      expect(result).toEqual(cancelledJob);
+    });
+
+    it('returns null without writing an audit log when cancellation conflicts', async () => {
+      const cancelledAt = new Date('2026-08-06T09:00:00.000Z');
+
+      jobUpdateManyMock.mockResolvedValue({
+        count: 0,
+      });
+
+      const result = await cancelJob({
+        jobId: 'job-123',
+        userId: 'user-123',
+        expectedStatuses: ['SCHEDULED', 'QUEUED', 'RETRYING'],
+        cancelledAt,
+      });
+
+      expect(jobLogCreateMock).not.toHaveBeenCalled();
+      expect(jobFindFirstMock).not.toHaveBeenCalled();
+      expect(result).toBeNull();
+    });
+
+    it('propagates audit-log transaction failures during cancellation', async () => {
+      const cancelledAt = new Date('2026-08-06T09:00:00.000Z');
+
+      jobUpdateManyMock.mockResolvedValue({
+        count: 1,
+      });
+      jobLogCreateMock.mockRejectedValue(new Error('Cancellation log failed.'));
+
+      await expect(
+        cancelJob({
+          jobId: 'job-123',
+          userId: 'user-123',
+          expectedStatuses: ['SCHEDULED', 'QUEUED', 'RETRYING'],
+          cancelledAt,
+        }),
+      ).rejects.toThrow('Cancellation log failed.');
+
+      expect(jobFindFirstMock).not.toHaveBeenCalled();
     });
   });
 

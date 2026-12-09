@@ -15,6 +15,8 @@
  * lifecycle transitions remain isolated in the worker repository.
  */
 
+import { WORKER_HEALTH_DEFAULTS } from '@dispatchiq/shared';
+
 import {
   completeClaimedJob,
   moveJobToDeadLetter,
@@ -23,25 +25,61 @@ import {
 
 const DEFAULT_RETRY_BASE_DELAY_MS = 1_000;
 const DEFAULT_RETRY_MAX_DELAY_MS = 5 * 60 * 1_000;
+const DEFAULT_EXECUTION_TIMEOUT_MS = WORKER_HEALTH_DEFAULTS.EXECUTION_TIMEOUT_MS;
 
 const MAX_ERROR_MESSAGE_LENGTH = 2_000;
 
 const UNKNOWN_EXECUTION_ERROR_MESSAGE = 'Job execution failed with an unknown error.';
 
 /**
- * Normalizes an unknown handler failure into a bounded persisted message.
+ * Redacts credentials, tokens, API keys, passwords, and sensitive query
+ * parameters from an error or log message while preserving non-sensitive
+ * diagnostic text.
+ *
+ * @param {string} message Raw diagnostic message.
+ * @returns {string} Redacted message safe for persistence and logging.
+ */
+export function redactSensitiveData(message) {
+  if (typeof message !== 'string' || message.length === 0) {
+    return '';
+  }
+
+  return message
+    .replace(
+      /(postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqps?|https?):\/\/([^:\s/@]+):([^@\s/@]+)@/gi,
+      '$1://[REDACTED]:[REDACTED]@',
+    )
+    .replace(/\bdiq_(?:live|test)_[A-Za-z0-9_-]+\b/g, '[REDACTED_API_KEY]')
+    .replace(/\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\b/g, '[REDACTED_JWT]')
+    .replace(
+      /(\bauthorization\s*[:=]\s*["']?(?:bearer|basic)\s+)(?!\[REDACTED)[^\s"',;]+/gi,
+      '$1[REDACTED]',
+    )
+    .replace(/(\b(?:bearer|basic)\s+)(?!\[REDACTED)[A-Za-z0-9._~+/=-]{8,}/gi, '$1[REDACTED]')
+    .replace(
+      /([?&](?:access_token|refresh_token|id_token|token|api_key|apikey|key|secret|client_secret|password|passwd|pwd|auth|signature|sig|x-amz-signature|x-amz-credential|x-amz-security-token)=)(?!\[REDACTED)([^&\s#"']+)/gi,
+      '$1[REDACTED]',
+    )
+    .replace(
+      /((?:["']?(?:x-api-key|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|jwt(?:_access_secret)?|password|passwd|secret|client_secret|authorization)["']?\s*[:=]\s*["']))(?!\[REDACTED)([^"']+)(["'])/gi,
+      '$1[REDACTED]$3',
+    )
+    .replace(
+      /((?:x-api-key|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|jwt(?:_access_secret)?|password|passwd|secret|client_secret|authorization)\s*[:=]\s*)(?!\[REDACTED)([^\s"',;}\]]+)/gi,
+      '$1[REDACTED]',
+    );
+}
+
+/**
+ * Normalizes and redacts an unknown handler failure into a bounded persisted
+ * message.
  *
  * This helper intentionally operates only on handler-execution failures.
  * Infrastructure and persistence failures must never be converted into job
  * failure metadata; those errors propagate to the runtime instead.
  *
- * The current implementation bounds message size and normalizes unusual
- * thrown values. Secret redaction will be handled as a separate reliability
- * hardening task because arbitrary Error.message values may still contain
- * sensitive information.
- *
  * @param {unknown} error Unknown handler failure.
- * @returns {string} Bounded execution-error message.
+ * @returns {string} Bounded, redacted execution-error message.
  */
 export function normalizeExecutionError(error) {
   let message;
@@ -54,7 +92,7 @@ export function normalizeExecutionError(error) {
     return UNKNOWN_EXECUTION_ERROR_MESSAGE;
   }
 
-  const normalizedMessage = message.trim();
+  const normalizedMessage = redactSensitiveData(message).trim();
 
   if (normalizedMessage.length === 0) {
     return UNKNOWN_EXECUTION_ERROR_MESSAGE;
@@ -175,6 +213,97 @@ function validateClaim(claim) {
 }
 
 /**
+ * Creates a bounded timeout error for a hung job handler.
+ *
+ * @param {number} executionTimeoutMs Configured execution timeout.
+ * @returns {Error} Timeout error.
+ */
+function createExecutionTimeoutError(executionTimeoutMs) {
+  const error = new Error(`Job execution timed out after ${executionTimeoutMs}ms.`);
+  error.name = 'JobExecutionTimeoutError';
+  return error;
+}
+
+/**
+ * Runs a job handler with a bounded execution timeout and cooperative
+ * AbortSignal cancellation.
+ *
+ * A timed-out invocation settles immediately once the timeout expires and
+ * detaches late handler completion or rejection so an uncooperative handler
+ * cannot mutate job state after timeout reconciliation or trigger unhandled
+ * promise rejections.
+ *
+ * @param {(job: object, context: { signal: AbortSignal }) => Promise<unknown>} handler
+ * Job handler function.
+ * @param {object} job Claimed job record.
+ * @param {{
+ *   executionTimeoutMs: number,
+ *   setTimeoutFn: typeof setTimeout,
+ *   clearTimeoutFn: typeof clearTimeout
+ * }} options Timeout controls.
+ * @returns {Promise<{ error: unknown, timedOut: boolean }>} Execution outcome.
+ */
+function executeHandlerWithTimeout(
+  handler,
+  job,
+  { executionTimeoutMs, setTimeoutFn, clearTimeoutFn },
+) {
+  const abortController = new AbortController();
+
+  return new Promise((resolve) => {
+    let settled = false;
+    let timer = null;
+
+    const cleanupTimer = () => {
+      if (timer !== null) {
+        clearTimeoutFn(timer);
+        timer = null;
+      }
+    };
+
+    const finish = (outcome) => {
+      if (settled) {
+        return;
+      }
+
+      settled = true;
+      cleanupTimer();
+      resolve(outcome);
+    };
+
+    timer = setTimeoutFn(() => {
+      const timeoutError = createExecutionTimeoutError(executionTimeoutMs);
+      abortController.abort(timeoutError);
+      finish({
+        error: timeoutError,
+        timedOut: true,
+      });
+    }, executionTimeoutMs);
+
+    const handlerPromise = Promise.resolve().then(() =>
+      handler(job, {
+        signal: abortController.signal,
+      }),
+    );
+
+    handlerPromise.then(
+      () => {
+        finish({
+          error: null,
+          timedOut: false,
+        });
+      },
+      (error) => {
+        finish({
+          error,
+          timedOut: false,
+        });
+      },
+    );
+  });
+}
+
+/**
  * Creates a processor for worker-owned claimed jobs.
  *
  * A resolved processor invocation means the claim reached a safe persisted
@@ -190,10 +319,13 @@ function validateClaim(claim) {
  *
  * @param {{
  *   workerId: string,
- *   handlers: Record<string, (job: object) => Promise<unknown>>,
+ *   handlers: Record<string, (job: object, context?: { signal?: AbortSignal }) => Promise<unknown>>,
  *   retryBaseDelayMs?: number,
  *   retryMaxDelayMs?: number,
- *   now?: () => Date
+ *   executionTimeoutMs?: number,
+ *   now?: () => Date,
+ *   setTimeoutFn?: typeof setTimeout,
+ *   clearTimeoutFn?: typeof clearTimeout
  * }} options Processor configuration.
  * @returns {(claim: {
  *   job: {
@@ -212,7 +344,10 @@ export function createJobProcessor({
   handlers,
   retryBaseDelayMs = DEFAULT_RETRY_BASE_DELAY_MS,
   retryMaxDelayMs = DEFAULT_RETRY_MAX_DELAY_MS,
+  executionTimeoutMs = DEFAULT_EXECUTION_TIMEOUT_MS,
   now = () => new Date(),
+  setTimeoutFn = setTimeout,
+  clearTimeoutFn = clearTimeout,
 }) {
   if (typeof workerId !== 'string' || workerId.trim().length === 0) {
     throw new Error('Job processor requires a valid workerId.');
@@ -222,8 +357,16 @@ export function createJobProcessor({
     throw new Error('Job processor requires a handlers object.');
   }
 
+  if (!Number.isInteger(executionTimeoutMs) || executionTimeoutMs <= 0) {
+    throw new Error('Job processor executionTimeoutMs must be a positive integer.');
+  }
+
   if (typeof now !== 'function') {
     throw new Error('Job processor now must be a function.');
+  }
+
+  if (typeof setTimeoutFn !== 'function' || typeof clearTimeoutFn !== 'function') {
+    throw new Error('Job processor requires setTimeout and clearTimeout functions.');
   }
 
   /*
@@ -240,9 +383,9 @@ export function createJobProcessor({
   /**
    * Executes and reconciles one claimed job.
    *
-   * Handler failures are captured separately from persistence failures.
-   * Repository operations deliberately execute outside the handler catch
-   * boundary so any database/ownership failure propagates to the runtime.
+   * Handler failures and timeouts are captured separately from persistence
+   * failures. Repository operations deliberately execute outside the handler
+   * catch boundary so any database/ownership failure propagates to the runtime.
    *
    * @param {{
    *   job: {
@@ -279,21 +422,19 @@ export function createJobProcessor({
       throw new Error('Job processor clock returned an invalid start timestamp.');
     }
 
-    let executionError = null;
-
     /*
-     * Only handler execution belongs inside this catch boundary.
+     * Only handler execution belongs inside the timeout/execution boundary.
      *
      * Repository failures must remain outside it. If an external side effect
      * succeeds but completion persistence fails, at-least-once semantics
      * require the uncertainty to propagate to the runtime rather than being
      * misclassified as another handler failure.
      */
-    try {
-      await handler(job);
-    } catch (error) {
-      executionError = error;
-    }
+    const { error: executionError, timedOut } = await executeHandlerWithTimeout(handler, job, {
+      executionTimeoutMs,
+      setTimeoutFn,
+      clearTimeoutFn,
+    });
 
     const finishedAt = now();
 
@@ -324,6 +465,7 @@ export function createJobProcessor({
     }
 
     const errorMessage = normalizeExecutionError(executionError);
+    const attemptStatus = timedOut ? 'TIMED_OUT' : undefined;
 
     const attemptsRemain = job.attemptCount < job.maxAttempts;
 
@@ -339,6 +481,7 @@ export function createJobProcessor({
         errorMessage,
         failedAt: finishedAt,
         durationMs,
+        ...(attemptStatus ? { attemptStatus } : {}),
       });
 
       return;
@@ -364,6 +507,7 @@ export function createJobProcessor({
       retryAt,
       failedAt: finishedAt,
       durationMs,
+      ...(attemptStatus ? { attemptStatus } : {}),
     });
   };
 }

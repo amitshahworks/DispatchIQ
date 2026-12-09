@@ -7,19 +7,45 @@
  * later without changing the worker processor contract.
  */
 
+import { REPORT_SUPPORTED_FORMATS } from '@dispatchiq/shared';
+
 const DEFAULT_SIMULATED_DELAY_MS = 50;
 
-const SUPPORTED_FORMATS = new Set(['PDF', 'CSV', 'JSON']);
+const SUPPORTED_FORMATS = new Set(REPORT_SUPPORTED_FORMATS);
 
 /**
- * Resolves after the supplied delay.
+ * Resolves after the supplied delay, or rejects immediately if aborted.
  *
  * @param {number} delayMs Delay duration in milliseconds.
+ * @param {AbortSignal} [signal] Optional cooperative cancellation signal.
  * @returns {Promise<void>}
  */
-function sleep(delayMs) {
-  return new Promise((resolve) => {
-    setTimeout(resolve, delayMs);
+function sleep(delayMs, signal) {
+  if (signal?.aborted) {
+    return Promise.reject(
+      signal.reason instanceof Error ? signal.reason : new Error('Operation aborted.'),
+    );
+  }
+
+  return new Promise((resolve, reject) => {
+    let onAbort;
+
+    const timer = setTimeout(() => {
+      if (signal && onAbort) {
+        signal.removeEventListener('abort', onAbort);
+      }
+
+      resolve();
+    }, delayMs);
+
+    if (signal) {
+      onAbort = () => {
+        clearTimeout(timer);
+        reject(signal.reason instanceof Error ? signal.reason : new Error('Operation aborted.'));
+      };
+
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
   });
 }
 
@@ -98,14 +124,14 @@ export function createReportGenerationHandler({
     throw new Error('REPORT_GENERATION handler requires a sleep function.');
   }
 
-  return async function handleReportGenerationJob(job) {
+  return async function handleReportGenerationJob(job, { signal } = {}) {
     if (!job || typeof job !== 'object') {
       throw new Error('REPORT_GENERATION handler requires a job object.');
     }
 
     const payload = validateReportGenerationPayload(job.payload);
 
-    await sleepFn(delayMs);
+    await (signal ? sleepFn(delayMs, signal) : sleepFn(delayMs));
 
     return {
       jobId: job.id,

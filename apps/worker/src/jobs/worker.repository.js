@@ -11,6 +11,22 @@
 
 import { prisma } from '@dispatchiq/database';
 
+const FAILURE_ATTEMPT_STATUSES = new Set(['FAILED', 'TIMED_OUT']);
+
+/**
+ * Normalizes a failure attempt status, rejecting unsupported statuses.
+ *
+ * @param {string} attemptStatus Candidate attempt status.
+ * @returns {'FAILED' | 'TIMED_OUT'} Validated failure attempt status.
+ */
+function resolveFailureAttemptStatus(attemptStatus) {
+  if (!FAILURE_ATTEMPT_STATUSES.has(attemptStatus)) {
+    throw new Error(`Unsupported failure attempt status "${attemptStatus}".`);
+  }
+
+  return attemptStatus;
+}
+
 /**
  * Claims the next available job for a worker.
  *
@@ -236,7 +252,10 @@ export function releaseJobForRetry({
   retryAt,
   failedAt = new Date(),
   durationMs,
+  attemptStatus = 'FAILED',
 }) {
+  const normalizedAttemptStatus = resolveFailureAttemptStatus(attemptStatus);
+
   return prisma.$transaction(async (transaction) => {
     const transition = await transaction.job.updateMany({
       where: {
@@ -267,7 +286,7 @@ export function releaseJobForRetry({
         status: 'PROCESSING',
       },
       data: {
-        status: 'FAILED',
+        status: normalizedAttemptStatus,
         finishedAt: failedAt,
         durationMs,
         error: errorMessage,
@@ -285,12 +304,16 @@ export function releaseJobForRetry({
         jobId,
         level: 'WARN',
         event: 'JOB_RETRYING',
-        message: 'Job execution failed and was scheduled for retry.',
+        message:
+          normalizedAttemptStatus === 'TIMED_OUT'
+            ? 'Job execution timed out and was scheduled for retry.'
+            : 'Job execution failed and was scheduled for retry.',
         metadata: {
           workerId,
           attemptId,
           retryAt: retryAt.toISOString(),
           error: errorMessage,
+          ...(normalizedAttemptStatus === 'TIMED_OUT' ? { reason: 'EXECUTION_TIMEOUT' } : {}),
         },
       },
     });
@@ -326,7 +349,10 @@ export function moveJobToDeadLetter({
   errorMessage,
   failedAt = new Date(),
   durationMs,
+  attemptStatus = 'FAILED',
 }) {
+  const normalizedAttemptStatus = resolveFailureAttemptStatus(attemptStatus);
+
   return prisma.$transaction(async (transaction) => {
     const transition = await transaction.job.updateMany({
       where: {
@@ -356,7 +382,7 @@ export function moveJobToDeadLetter({
         status: 'PROCESSING',
       },
       data: {
-        status: 'FAILED',
+        status: normalizedAttemptStatus,
         finishedAt: failedAt,
         durationMs,
         error: errorMessage,
@@ -374,11 +400,15 @@ export function moveJobToDeadLetter({
         jobId,
         level: 'ERROR',
         event: 'JOB_DEAD_LETTERED',
-        message: 'Job exhausted its configured attempts and was moved to the dead-letter queue.',
+        message:
+          normalizedAttemptStatus === 'TIMED_OUT'
+            ? 'Job execution timed out after exhausting its configured attempts and was moved to the dead-letter queue.'
+            : 'Job exhausted its configured attempts and was moved to the dead-letter queue.',
         metadata: {
           workerId,
           attemptId,
           error: errorMessage,
+          ...(normalizedAttemptStatus === 'TIMED_OUT' ? { reason: 'EXECUTION_TIMEOUT' } : {}),
         },
       },
     });

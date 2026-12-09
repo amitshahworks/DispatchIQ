@@ -25,7 +25,7 @@ vi.mock('./worker.repository.js', () => ({
   moveJobToDeadLetter: moveJobToDeadLetterMock,
 }));
 
-const { calculateRetryDelayMs, createJobProcessor, normalizeExecutionError } =
+const { calculateRetryDelayMs, createJobProcessor, normalizeExecutionError, redactSensitiveData } =
   await import('./job-processor.js');
 
 /**
@@ -115,7 +115,9 @@ describe('job processor', () => {
 
       expect(emailHandler).toHaveBeenCalledOnce();
 
-      expect(emailHandler).toHaveBeenCalledWith(claim.job);
+      expect(emailHandler).toHaveBeenCalledWith(claim.job, {
+        signal: expect.any(AbortSignal),
+      });
 
       expect(completeClaimedJobMock).toHaveBeenCalledWith({
         jobId: claim.job.id,
@@ -639,6 +641,178 @@ describe('job processor', () => {
       expect(completeClaimedJobMock).not.toHaveBeenCalled();
     });
   });
+
+  describe('execution timeout and late completion protection', () => {
+    it('aborts cooperatively, clears timer, and retries with TIMED_OUT attempt status', async () => {
+      vi.useFakeTimers();
+
+      try {
+        let receivedSignal;
+        const handler = vi.fn((_job, { signal }) => {
+          receivedSignal = signal;
+          return new Promise((_resolve, reject) => {
+            signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+          });
+        });
+
+        const processClaim = createJobProcessor({
+          workerId: 'worker-123',
+          handlers: { EMAIL: handler },
+          executionTimeoutMs: 500,
+          retryBaseDelayMs: 1_000,
+          retryMaxDelayMs: 10_000,
+        });
+
+        const execution = processClaim(
+          createClaim({
+            job: { attemptCount: 1, maxAttempts: 3 },
+          }),
+        );
+
+        await vi.advanceTimersByTimeAsync(500);
+        await expect(execution).resolves.toBeUndefined();
+
+        expect(receivedSignal.aborted).toBe(true);
+        expect(releaseJobForRetryMock).toHaveBeenCalledWith(
+          expect.objectContaining({
+            jobId: 'job-123',
+            workerId: 'worker-123',
+            attemptId: 'attempt-123',
+            attemptStatus: 'TIMED_OUT',
+            errorMessage: 'Job execution timed out after 500ms.',
+          }),
+        );
+        expect(completeClaimedJobMock).not.toHaveBeenCalled();
+        expect(moveJobToDeadLetterMock).not.toHaveBeenCalled();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('moves timed-out jobs to DEAD_LETTER with TIMED_OUT attempt status when attempts are exhausted', async () => {
+      vi.useFakeTimers();
+
+      try {
+        const handler = vi.fn(() => new Promise(() => {}));
+
+        const processClaim = createJobProcessor({
+          workerId: 'worker-123',
+          handlers: { EMAIL: handler },
+          executionTimeoutMs: 250,
+        });
+
+        const execution = processClaim(
+          createClaim({
+            job: { attemptCount: 3, maxAttempts: 3 },
+          }),
+        );
+
+        await vi.advanceTimersByTimeAsync(250);
+        await expect(execution).resolves.toBeUndefined();
+
+        expect(moveJobToDeadLetterMock).toHaveBeenCalledWith(
+          expect.objectContaining({
+            jobId: 'job-123',
+            workerId: 'worker-123',
+            attemptId: 'attempt-123',
+            attemptStatus: 'TIMED_OUT',
+            errorMessage: 'Job execution timed out after 250ms.',
+          }),
+        );
+        expect(releaseJobForRetryMock).not.toHaveBeenCalled();
+        expect(completeClaimedJobMock).not.toHaveBeenCalled();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('prevents late completion or rejection from updating a timed-out job', async () => {
+      vi.useFakeTimers();
+
+      try {
+        let resolveLate;
+        let rejectLate;
+
+        const resolvingHandler = vi.fn(
+          () =>
+            new Promise((resolve) => {
+              resolveLate = resolve;
+            }),
+        );
+
+        const rejectingHandler = vi.fn(
+          () =>
+            new Promise((_resolve, reject) => {
+              rejectLate = reject;
+            }),
+        );
+
+        const processResolving = createJobProcessor({
+          workerId: 'worker-123',
+          handlers: { EMAIL: resolvingHandler },
+          executionTimeoutMs: 200,
+        });
+
+        const firstRun = processResolving(
+          createClaim({ job: { attemptCount: 1, maxAttempts: 3 } }),
+        );
+
+        await vi.advanceTimersByTimeAsync(200);
+        await firstRun;
+
+        resolveLate('late result');
+        await Promise.resolve();
+
+        expect(completeClaimedJobMock).not.toHaveBeenCalled();
+        expect(releaseJobForRetryMock).toHaveBeenCalledTimes(1);
+
+        const processRejecting = createJobProcessor({
+          workerId: 'worker-123',
+          handlers: { EMAIL: rejectingHandler },
+          executionTimeoutMs: 200,
+        });
+
+        const secondRun = processRejecting(
+          createClaim({ job: { attemptCount: 1, maxAttempts: 3 } }),
+        );
+
+        await vi.advanceTimersByTimeAsync(200);
+        await secondRun;
+
+        rejectLate(new Error('Late error after timeout'));
+        await Promise.resolve();
+
+        expect(releaseJobForRetryMock).toHaveBeenCalledTimes(2);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('clears the timeout timer when the handler finishes on time', async () => {
+      const clearTimeoutSpy = vi.fn(clearTimeout);
+
+      const processClaim = createJobProcessor({
+        workerId: 'worker-123',
+        handlers: { EMAIL: vi.fn().mockResolvedValue(undefined) },
+        executionTimeoutMs: 5_000,
+        clearTimeoutFn: clearTimeoutSpy,
+      });
+
+      await processClaim(createClaim());
+
+      expect(clearTimeoutSpy).toHaveBeenCalledOnce();
+    });
+
+    it.each([0, -50, 1.5, '500'])('rejects invalid executionTimeoutMs %s', (executionTimeoutMs) => {
+      expect(() =>
+        createJobProcessor({
+          workerId: 'worker-123',
+          handlers: {},
+          executionTimeoutMs,
+        }),
+      ).toThrow('Job processor executionTimeoutMs must be a positive integer.');
+    });
+  });
 });
 
 describe('retry delay calculation', () => {
@@ -731,5 +905,46 @@ describe('execution error normalization', () => {
     const result = normalizeExecutionError(new Error('x'.repeat(3_000)));
 
     expect(result).toHaveLength(2_000);
+  });
+
+  describe('secret redaction', () => {
+    it('redacts API keys, JWTs, headers, passwords, DB URLs, query secrets, and tokens', () => {
+      const raw = [
+        'Failed webhook https://user:topsecret@example.com/hook?token=tok123&api_key=k999&event=done',
+        'db=postgresql://dispatchiq:db_pass_123@localhost:5433/dispatchiq',
+        'Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.sig12345',
+        'x-api-key=diq_live_abcdefghijklmnopqrstuvwxyzABCDEFGH12345',
+        'password="MySecretPassword123"',
+        'refreshToken=opaque_refresh_secret_value accessToken="opaque_access_secret"',
+      ].join(' | ');
+
+      const redacted = redactSensitiveData(raw);
+
+      expect(redacted).not.toContain('topsecret');
+      expect(redacted).not.toContain('tok123');
+      expect(redacted).not.toContain('k999');
+      expect(redacted).not.toContain('db_pass_123');
+      expect(redacted).not.toContain('eyJhbGciOiJIUzI1NiJ9');
+      expect(redacted).not.toContain('diq_live_abcdefghijklmnopqrstuvwxyzABCDEFGH12345');
+      expect(redacted).not.toContain('MySecretPassword123');
+      expect(redacted).not.toContain('opaque_refresh_secret_value');
+      expect(redacted).not.toContain('opaque_access_secret');
+
+      expect(redacted).toContain('event=done');
+      expect(redacted).toContain('postgresql://[REDACTED]:[REDACTED]@localhost:5433/dispatchiq');
+      expect(redacted).toContain('[REDACTED_API_KEY]');
+    });
+
+    it('preserves non-sensitive diagnostic messages and normalizes redacted persistence errors', () => {
+      expect(normalizeExecutionError(new Error('Upstream returned HTTP 503 for /webhook'))).toBe(
+        'Upstream returned HTTP 503 for /webhook',
+      );
+
+      const persisted = normalizeExecutionError(
+        new Error('Auth failed with Bearer abcdef1234567890 on postgresql://u:p@host/db'),
+      );
+      expect(persisted).not.toContain('abcdef1234567890');
+      expect(persisted).toContain('postgresql://[REDACTED]:[REDACTED]@host/db');
+    });
   });
 });
