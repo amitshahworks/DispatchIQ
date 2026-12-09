@@ -24,8 +24,9 @@ const ADMIN_EMAIL = process.env.E2E_ADMIN_EMAIL || '';
 const ADMIN_PASSWORD = process.env.E2E_ADMIN_PASSWORD || '';
 
 async function loadChromium() {
+  const pwModule = process.env.PLAYWRIGHT_CORE_PATH || 'playwright-core';
   try {
-    const pw = await import('playwright-core');
+    const pw = await import(pwModule);
     return pw.chromium;
   } catch {
     throw new Error(
@@ -156,16 +157,16 @@ async function run() {
     await dialog.getByRole('button', { name: /submit job/i }).click();
     await dialog.waitFor({ state: 'detached' });
 
-    await page.waitForTimeout(2200);
+    await page.waitForTimeout(2500);
     let completedCount = 0;
-    for (let attempt = 0; attempt < 8; attempt += 1) {
+    for (let attempt = 0; attempt < 15; attempt += 1) {
       await page.getByRole('button', { name: /refresh/i }).click();
-      await page.waitForTimeout(700);
+      await page.waitForTimeout(900);
       completedCount = await page.locator('tbody tr:has-text("COMPLETED")').count();
       if (completedCount >= 3) {
         break;
       }
-      await page.waitForTimeout(800);
+      await page.waitForTimeout(1000);
     }
     assert.ok(
       completedCount >= 3,

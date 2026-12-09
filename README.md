@@ -198,6 +198,29 @@ See [scripts/verify-fullstack.mjs](scripts/verify-fullstack.mjs) for reproducibl
 
 ---
 
+## Live Zero-Cost Production Deployment (₹0)
+
+- **GitHub Repository:** https://github.com/amitshahworks/DispatchIQ
+- **Frontend (Cloudflare Pages Free):** https://dispatchiq-4p6.pages.dev
+- **Backend API (Render Free Web Service):** https://dispatchiq-api-ewl9.onrender.com (Health check: `GET /health`)
+- **Database (Neon Free PostgreSQL 17, AWS Singapore):** `dispatchiq` (strict `sslmode=verify-full&channel_binding=require`)
+- **CI Status:** [DispatchIQ CI](https://github.com/amitshahworks/DispatchIQ/actions) (Lint, Prettier, Prisma validate, 889 unit tests, 18 frontend tests, 7 PostgreSQL 17 integration tests, production Docker builds, dependency vulnerability audit)
+
+### Running the Local Cloud Worker Against Neon
+
+Because Render Free does not support continuous background workers, worker execution against the live cloud database runs cleanly from a local worker process using an untracked `.env.worker.cloud` file (copied from [.env.worker.cloud.example](.env.worker.cloud.example)):
+
+```bash
+# Start worker connected to Neon cloud database (ensure sslmode=verify-full)
+node --env-file=.env.worker.cloud apps/worker/src/worker.js
+
+# Stop cleanly with Ctrl+C (SIGINT) or SIGTERM to mark worker OFFLINE and conserve Neon CU-hours
+```
+
+When the local worker is stopped, the live web frontend and Render API remain operational: submitted jobs safely persist in Neon as `QUEUED` or `SCHEDULED` until a worker connects to claim and process them.
+
+---
+
 ## Free-Tier Deployment Limitations
 
 - **Neon Free PostgreSQL:** $0/mo, no card required, 1 GB storage, 100 CU-hours/mo, scales to zero after 5 min idle (cold start on wake; frequent worker polling consumes CU-hours).

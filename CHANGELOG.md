@@ -186,3 +186,14 @@ All notable changes to this project are documented here.
 - Added multi-stage non-root Dockerfiles for `api`, `worker`, `web` (unprivileged Nginx SPA + `/api/v1/` proxy + CSP headers), and `migrate`.
 - Extended `compose.yaml` for full-stack local orchestration while preserving `dispatchiq_postgres_data`.
 - Added `.github/workflows/ci.yml` covering linting, Prettier, Prisma validation, 889 unit tests, 7 PostgreSQL integration tests, Docker Compose image builds, and dependency vulnerability reporting.
+
+---
+
+## Stage 5 — GitHub Publication, CI Verification & Zero-Cost Cloud Deployment
+
+- Verified GitHub Actions CI (`DispatchIQ CI` run `48340533201` on `main` commit `8b9c105`) passing linting, formatting, Prisma validation, 889 unit tests, 7 PostgreSQL 17 integration tests, production Docker builds, and dependency vulnerability reporting.
+- Provisioned and configured isolated Neon Free PostgreSQL 17 (`dispatchiq` in Singapore) using `sslmode=verify-full&channel_binding=require`, applied all 3 Prisma migrations cleanly, and rotated database role credentials securely without exposing secrets.
+- Deployed production API (`apps/api/Dockerfile`) to Render Free Web Service (`https://dispatchiq-api-ewl9.onrender.com`) with strict `CORS_ORIGIN=https://dispatchiq-4p6.pages.dev` and `TRUST_PROXY_HOPS=1`.
+- Deployed React 19 SPA frontend (`apps/web`) to Cloudflare Pages Free (`https://dispatchiq-4p6.pages.dev`) with SPA `_redirects` routing and strict CSP `_headers`.
+- Verified live browser E2E (`scripts/verify-fullstack.mjs`) across authentication, RBAC, job execution via local cloud worker against Neon, scheduled cancellation, API keys, Admin metrics, Worker monitoring, and mobile responsiveness with 0 console/page/server errors.
+- Gracefully stopped temporary cloud worker and removed all temporary test accounts and records from Neon.
