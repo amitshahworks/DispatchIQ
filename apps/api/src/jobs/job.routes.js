@@ -15,6 +15,7 @@ import { Router } from 'express';
 
 import { authenticateAny } from '../middleware/authenticate-any.js';
 import { authenticate } from '../middleware/authenticate.js';
+import { rejectDemoAccountWrites } from '../middleware/reject-demo-writes.js';
 import { validate } from '../middleware/validate.js';
 import {
   cancelJobController,
@@ -45,7 +46,13 @@ export const jobRouter = Router();
  * the controller and service continue enforcing job ownership using the same
  * user identifier regardless of credential type.
  */
-jobRouter.post('/', authenticateAny, validate(createJobSchema), createJobController);
+jobRouter.post(
+  '/',
+  authenticateAny,
+  rejectDemoAccountWrites('Job creation is disabled for the public demo account.'),
+  validate(createJobSchema),
+  createJobController,
+);
 
 /**
  * Returns jobs owned by the authenticated user.
@@ -79,6 +86,7 @@ jobRouter.get(
 jobRouter.post(
   '/:jobId/retry',
   authenticate,
+  rejectDemoAccountWrites('Job retries are disabled for the public demo account.'),
   validate(jobIdParamsSchema, 'params'),
   retryDeadLetterJobController,
 );
@@ -99,6 +107,7 @@ jobRouter.get('/:jobId', authenticate, validate(jobIdParamsSchema, 'params'), ge
 jobRouter.post(
   '/:jobId/cancel',
   authenticate,
+  rejectDemoAccountWrites('Job cancellation is disabled for the public demo account.'),
   validate(jobIdParamsSchema, 'params'),
   cancelJobController,
 );

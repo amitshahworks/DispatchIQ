@@ -1,5 +1,5 @@
-import { useState } from 'react';
-import { Link, Navigate, useLocation, useNavigate } from 'react-router-dom';
+import { useEffect, useState } from 'react';
+import { Link, Navigate, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 
 import { useAuth } from '../context/AuthContext.jsx';
 import { useToast } from '../context/ToastContext.jsx';
@@ -9,11 +9,29 @@ export function LoginPage() {
   const toast = useToast();
   const navigate = useNavigate();
   const location = useLocation();
+  const [searchParams] = useSearchParams();
+  const isDemoMode = searchParams.get('demo') === 'true';
 
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [error, setError] = useState('');
   const [submitting, setSubmitting] = useState(false);
+
+  useEffect(() => {
+    if (!isDemoMode) {
+      return;
+    }
+
+    const demoEmail = import.meta.env?.VITE_DEMO_EMAIL?.trim() ?? '';
+    const demoPassword = import.meta.env?.VITE_DEMO_PASSWORD ?? '';
+
+    if (!demoEmail || !demoPassword) {
+      return;
+    }
+
+    setEmail(demoEmail);
+    setPassword(demoPassword);
+  }, [isDemoMode]);
 
   if (isAuthenticated) {
     const redirectTo = location.state?.from?.pathname || '/';

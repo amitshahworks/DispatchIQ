@@ -12,6 +12,11 @@
 import { prisma } from '@dispatchiq/database';
 
 const FAILURE_ATTEMPT_STATUSES = new Set(['FAILED', 'TIMED_OUT']);
+const DEFAULT_DEMO_USER_EMAIL = 'demo@dispatchiq.dev';
+
+function getExcludedDemoUserEmail() {
+  return process.env.DEMO_USER_EMAIL?.trim().toLowerCase() || DEFAULT_DEMO_USER_EMAIL;
+}
 
 /**
  * Normalizes a failure attempt status, rejecting unsupported statuses.
@@ -61,6 +66,8 @@ function resolveFailureAttemptStatus(attemptStatus) {
  */
 
 export function claimNextJob({ workerId, claimedAt = new Date() }) {
+  const excludedDemoEmail = getExcludedDemoUserEmail();
+
   return prisma.$transaction(async (transaction) => {
     const claimableJobs = await transaction.$queryRaw`
         SELECT "id"
@@ -69,6 +76,13 @@ export function claimNextJob({ workerId, claimedAt = new Date() }) {
           AND "available_at" <= ${claimedAt}
           AND "locked_by_worker_id" IS NULL
           AND "attempt_count" < "max_attempts"
+          AND ("idempotency_key" IS NULL OR "idempotency_key" NOT LIKE 'demo-%')
+          AND NOT EXISTS (
+            SELECT 1
+            FROM "users" u
+            WHERE u."id" = "jobs"."user_id"
+              AND LOWER(u."email") = ${excludedDemoEmail}
+          )
         ORDER BY
         CASE "priority"
           WHEN 'HIGH' THEN 3

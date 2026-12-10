@@ -4,7 +4,7 @@ import '../test/setup.js';
 import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mockAuth = {
   user: null,
@@ -113,6 +113,10 @@ describe('Authentication, Protected Routes, and Role Navigation', () => {
     mockAuth.login.mockReset();
     mockAuth.register.mockReset();
     mockAuth.logout.mockReset();
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
   });
 
   it('redirects unauthenticated users to /login and validates login inputs', async () => {
@@ -240,5 +244,33 @@ describe('Authentication, Protected Routes, and Role Navigation', () => {
 
     expect(screen.getByRole('link', { name: /metrics & analytics/i })).toBeInTheDocument();
     expect(screen.getByRole('link', { name: /^workers$/i })).toBeInTheDocument();
+  });
+
+  it('silently prefills demo credentials only on /login?demo=true without auto-submitting or adding demo UI', () => {
+    vi.stubEnv('VITE_DEMO_EMAIL', 'demo@dispatchiq.dev');
+    vi.stubEnv('VITE_DEMO_PASSWORD', 'PublicDemo!2026');
+
+    const { unmount } = render(
+      <MemoryRouter initialEntries={['/login']}>
+        <AppRoutes />
+      </MemoryRouter>,
+    );
+
+    expect(screen.getByLabelText(/email address/i)).toHaveValue('');
+    expect(screen.getByLabelText(/^password$/i)).toHaveValue('');
+    expect(mockAuth.login).not.toHaveBeenCalled();
+    unmount();
+
+    render(
+      <MemoryRouter initialEntries={['/login?demo=true']}>
+        <AppRoutes />
+      </MemoryRouter>,
+    );
+
+    expect(screen.getByLabelText(/email address/i)).toHaveValue('demo@dispatchiq.dev');
+    expect(screen.getByLabelText(/^password$/i)).toHaveValue('PublicDemo!2026');
+    expect(mockAuth.login).not.toHaveBeenCalled();
+    expect(screen.queryByText(/demo access/i)).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /demo/i })).not.toBeInTheDocument();
   });
 });

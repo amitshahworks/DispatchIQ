@@ -112,6 +112,8 @@ describe('worker repository', () => {
       expect(queryText).toContain('"available_at" <=');
 
       expect(queryText).toContain('"locked_by_worker_id" IS NULL');
+      expect(queryText).toContain(`NOT LIKE 'demo-%'`);
+      expect(queryText).toContain('LOWER(u."email") =');
 
       expect(queryClaimedAt).toBe(claimedAt);
 

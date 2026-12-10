@@ -20,12 +20,14 @@ import {
 } from './auth.refresh-token.js';
 import {
   createUser,
+  deleteExpiredRefreshTokens,
   findRefreshToken,
   findUserByEmail,
   revokeRefreshToken,
   rotateRefreshToken,
   storeRefreshToken,
 } from './auth.repository.js';
+import { isDemoAccountUser } from '../middleware/reject-demo-writes.js';
 import { generateAccessToken } from './auth.tokens.js';
 
 /**
@@ -116,6 +118,10 @@ export async function login(input) {
     throw new AppError('Invalid email or password.', HTTP_STATUS.UNAUTHORIZED, {
       code: 'INVALID_CREDENTIALS',
     });
+  }
+
+  if (isDemoAccountUser(user)) {
+    await deleteExpiredRefreshTokens();
   }
 
   const accessToken = generateAccessToken({

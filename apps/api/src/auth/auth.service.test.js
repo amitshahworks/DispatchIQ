@@ -11,6 +11,7 @@ const storeRefreshTokenMock = vi.fn();
 const revokeRefreshTokenMock = vi.fn();
 const findRefreshTokenMock = vi.fn();
 const rotateRefreshTokenMock = vi.fn();
+const deleteExpiredRefreshTokensMock = vi.fn();
 
 const hashPasswordMock = vi.fn();
 const verifyPasswordMock = vi.fn();
@@ -28,6 +29,7 @@ vi.mock('./auth.repository.js', () => ({
   revokeRefreshToken: revokeRefreshTokenMock,
   findRefreshToken: findRefreshTokenMock,
   rotateRefreshToken: rotateRefreshTokenMock,
+  deleteExpiredRefreshTokens: deleteExpiredRefreshTokensMock,
 }));
 
 vi.mock('./auth.password.js', () => ({

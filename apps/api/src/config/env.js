@@ -282,6 +282,16 @@ const envSchema = z
       .int()
       .positive('WORKER_STALE_AFTER_MS must be a positive integer.')
       .default(WORKER_HEALTH_DEFAULTS.STALE_AFTER_MS),
+
+    /**
+     * Optional email override for the restricted read-only public demo user.
+     */
+    DEMO_USER_EMAIL: z
+      .string()
+      .trim()
+      .email('DEMO_USER_EMAIL must be a valid email address.')
+      .transform((value) => value.toLowerCase())
+      .optional(),
   })
   .refine((data) => data.WORKER_STALE_AFTER_MS > data.WORKER_HEARTBEAT_INTERVAL_MS, {
     message: 'WORKER_STALE_AFTER_MS must be greater than WORKER_HEARTBEAT_INTERVAL_MS.',

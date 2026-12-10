@@ -12,6 +12,7 @@
 import { Router } from 'express';
 
 import { authenticate } from '../middleware/authenticate.js';
+import { rejectDemoAccountWrites } from '../middleware/reject-demo-writes.js';
 import { validate } from '../middleware/validate.js';
 import {
   createApiKeyController,
@@ -30,7 +31,12 @@ apiKeyRouter.use(authenticate);
  * The raw credential is returned only by the creation response and cannot be
  * retrieved again after the request completes.
  */
-apiKeyRouter.post('/', validate(createApiKeySchema), createApiKeyController);
+apiKeyRouter.post(
+  '/',
+  rejectDemoAccountWrites('API key creation is disabled for the public demo account.'),
+  validate(createApiKeySchema),
+  createApiKeyController,
+);
 
 /**
  * Lists safe metadata for API keys owned by the authenticated user.
@@ -42,6 +48,7 @@ apiKeyRouter.get('/', listApiKeysController);
  */
 apiKeyRouter.post(
   '/:apiKeyId/revoke',
+  rejectDemoAccountWrites('API key revocation is disabled for the public demo account.'),
   validate(apiKeyIdParamsSchema, 'params'),
   revokeApiKeyController,
 );
